@@ -23,7 +23,8 @@ imge/
     ├── app.rs             # Main eframe::App, menu bar, toolbar, shortcuts, drag & drop
     ├── image_engine.rs    # Core engine: DynamicImage, undo/redo history, image transforms & I/O
     ├── viewer.rs          # Canvas widget: zoom/pan & crop rectangle selection
-    └── dialogs.rs         # Modals: Resize, JPEG Quality, EXIF Info & Lossless JPEG
+    ├── dialogs.rs         # Modals: Resize, JPEG Quality, EXIF Info & Lossless JPEG
+    └── save_dialog.rs     # Native/portal save dialog with filter detection & extension resolution
 ```
 
 ## 3. Tech Stack & Dependencies

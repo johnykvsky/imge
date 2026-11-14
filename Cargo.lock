@@ -1391,16 +1391,20 @@ dependencies = [
 
 [[package]]
 name = "imge"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "arboard",
  "eframe",
  "image",
  "kamadak-exif",
+ "libc",
  "raw-window-handle",
  "rfd",
+ "serde",
  "turbojpeg",
+ "url",
  "x11rb",
+ "zbus",
 ]
 
 [[package]]

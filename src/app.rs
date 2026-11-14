@@ -235,33 +235,43 @@ impl ImgeApp {
             return;
         }
 
-        let dialog = rfd::FileDialog::new()
-            .set_title("Save Image As")
-            .add_filter("PNG Image (*.png)", &["png"])
-            .add_filter("JPEG Image (*.jpg, *.jpeg)", &["jpg", "jpeg"])
-            .add_filter("WebP Image (*.webp)", &["webp"])
-            .add_filter("GIF Image (*.gif)", &["gif"])
-            .add_filter("BMP Image (*.bmp)", &["bmp"])
-            .add_filter("TIFF Image (*.tiff, *.tif)", &["tiff", "tif"]);
+        let suggested_name = match self.engine.file_path {
+            Some(ref path) => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(crate::save_dialog::generate_new_filename),
+            None => crate::save_dialog::generate_new_filename(),
+        };
 
-        if let Some(ref path) = self.engine.file_path {
-            if let Some(parent) = path.parent() {
-                let dialog = dialog.set_directory(parent);
-                if let Some(selected) = dialog.save_file() {
-                    self.handle_save_target(selected);
-                }
-                return;
-            }
-        }
+        let starting_dir = self.engine.file_path.as_ref().and_then(|p| p.parent());
+        let current_ext = self
+            .engine
+            .file_path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str());
 
-        if let Some(selected) = dialog.save_file() {
+        if let Some(selected) = crate::save_dialog::prompt_save_file(
+            "Save Image As",
+            &suggested_name,
+            starting_dir,
+            current_ext,
+        ) {
             self.handle_save_target(selected);
         }
     }
 
     fn handle_save_target(&mut self, mut path: PathBuf) {
         if path.extension().is_none() {
-            path.set_extension("png");
+            let fallback_ext = self
+                .engine
+                .file_path
+                .as_ref()
+                .and_then(|p| p.extension())
+                .and_then(|e| e.to_str())
+                .unwrap_or("png");
+            path.set_extension(fallback_ext);
         }
 
         let ext = path
