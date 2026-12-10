@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "imge"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "arboard",
  "eframe",

@@ -1,6 +1,6 @@
 [package]
 name = "imge"
-version = "0.0.3"
+version = "0.0.4"
 default-run = "imge"
 edition = "2024"
 rust-version = "1.89"

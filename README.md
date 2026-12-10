@@ -4,7 +4,7 @@ A fast, lightweight, and easy-to-use native image viewer and manipulation applic
 
 Designed for quick edits without unnecessary complexity: open, paste from clipboard, crop, resize, rotate, flip, and export to any popular image format. No layers, no heavy drawing tools, minimal memory footprint.
 
-![Version](https://img.shields.io/badge/version-v0.0.3-brightgreen)
+![Version](https://img.shields.io/badge/version-v0.0.4-brightgreen)
 ![imge](https://img.shields.io/badge/Language-Rust-orange)
 ![GUI](https://img.shields.io/badge/GUI-egui%20%2F%20eframe-blue)
 ![Engine](https://img.shields.io/badge/Engine-image--rs-green)
