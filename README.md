@@ -17,7 +17,8 @@ Designed for quick edits without unnecessary complexity: open, paste from clipbo
 
 ## Features
 
-- ⚡ **Instant Startup & Native Performance**: Standalone native ELF binary with sub-50ms launch time and tiny RAM footprint (~30 MB).
+- ⚡ **Fast Startup & Native Performance**: A single native binary (about 13 MB) whose window appears in about 0.1 s, with no CPU use while idle. See [Performance](#performance).
+- 🖥️ **Fullscreen (`F11`)**: Shows just the image.
 - 📋 **Paste from Clipboard (`Ctrl+V`)**: Instant paste from screenshots (`PrintScreen`), browsers, or other apps directly into an editable canvas, ready to save.
 - 📐 **Smart Resize (`Ctrl+R`)**:
   - Pixel dimensions or percentage scale.
@@ -33,9 +34,10 @@ Designed for quick edits without unnecessary complexity: open, paste from clipbo
 - 💾 **Multi-Format Export**:
   - Save as PNG, JPEG, WebP, GIF, BMP, TIFF.
   - Interactive quality slider for lossy JPEG compression.
-- ⏪ **Undo / Redo (`Ctrl+Z` / `Ctrl+Y`)**: Non-destructive history for all operations.
+- ⏪ **Undo / Redo (`Ctrl+Z` / `Ctrl+Y`)**: Up to 3 steps of history.
+- 🛡️ **Safe Saving**: Files are replaced atomically, JPEG metadata (EXIF, ICC) is kept, and you are asked before unsaved changes are discarded.
 - ℹ️ **Image Information & EXIF (`I`)**: View image properties (dimensions, aspect ratio, color depth, memory footprint) and detailed camera EXIF tags.
-- 📁 **Folder Navigation**: Browse previous/next images in the same folder using arrow keys or `Space`/`Backspace`.
+- 📁 **Folder Navigation**: Browse previous/next images in the same folder using arrow keys or `Space`/`Backspace`. For instant switching, turn on **View → Preload Adjacent Images** (off by default to save memory; stored as `preload=true` in `~/.config/imge/config`).
 - 🖱️ **Drag and Drop**: Drag any image file from Dolphin, Nautilus, or your desktop directly into the window.
 
 ---
@@ -47,11 +49,11 @@ Designed for quick edits without unnecessary complexity: open, paste from clipbo
 | `Ctrl + O` | Open image file |
 | `Ctrl + V` | **Paste image from clipboard** |
 | `Ctrl + C` | **Copy to clipboard** (selection if active, otherwise full image) |
-| `Ctrl + S` | Save image |
+| `Ctrl + S` | Save image (asks for quality when overwriting a JPEG) |
 | `Ctrl + Shift + S` | Save As (choose format / location) |
 | `Ctrl + R` | **Resize image** |
 | `Enter` / Double-Click | **Crop** to selected rectangle |
-| `Escape` | **Close application** (or clear crop selection if active) |
+| `Escape` | **Close application** (first clears the crop selection or leaves fullscreen) |
 | `Ctrl + Q` | **Quit application** |
 | `I` | **Image Information & EXIF metadata** |
 | `Shift + J` | **JPG Lossless Operations dialog** |
@@ -63,6 +65,7 @@ Designed for quick edits without unnecessary complexity: open, paste from clipbo
 | `Ctrl + Shift + Z` / `Ctrl + Y` | Redo |
 | `1` / `Ctrl + 0` | 100% Actual Size |
 | `F` | Fit image to window |
+| `F11` | Toggle fullscreen |
 | `Left-Click Drag` | Draw rubber-band crop selection |
 | `Right-Click Drag` | **Pan / move image** in window |
 | `Right-Click` | Clear crop selection |
@@ -73,17 +76,31 @@ Designed for quick edits without unnecessary complexity: open, paste from clipbo
 
 ---
 
+## Performance
+
+Measured on an AMD Ryzen 7 5800H under X11. Results vary with hardware and graphics drivers.
+
+| Opening | Time to window | Private memory | Total memory (PSS) |
+| :--- | :--- | :--- | :--- |
+| Nothing | ~90 ms | ~27 MB | 70–85 MB |
+| 1080p JPEG | ~110 ms | ~37 MB | 80–95 MB |
+| 4K JPEG | ~150 ms | ~55 MB | 95–115 MB |
+
+Private memory is what imge alone uses. PSS adds its proportional share of libraries it shares with other programs, mostly the OpenGL driver, so it varies with what else is running. Turning on image preloading uses more memory, depending on the size of the neighboring images. Run `make bench` to measure on your machine.
+
+---
+
 ## Building from Source
 
 ### Prerequisites
-- **Rust & Cargo** (1.80+):
+- **Rust & Cargo** (1.89+):
   ```bash
   # Available via rustup:
   rustup default stable
   ```
-- **System Dependencies**:
+- **System Dependencies** (libjpeg-turbo **3.0 or newer** is required):
   - Arch / Manjaro: `sudo pacman -S libjpeg-turbo pkgconf` (usually pre-installed)
-  - Ubuntu / Debian: `sudo apt install libturbojpeg0-dev pkg-config`
+  - Ubuntu / Debian: `sudo apt install libturbojpeg0-dev pkg-config`, only if your release ships version 3. Ubuntu 24.04 and older ship 2.1, so install 3.x from the [libjpeg-turbo releases](https://github.com/libjpeg-turbo/libjpeg-turbo/releases).
   - Fedora: `sudo dnf install turbojpeg-devel pkgconf-pkg-config`
 
 ### Quick Commands (Makefile)
@@ -133,6 +150,12 @@ Open a specific image file:
 Run test suite:
 ```bash
 cargo test
+```
+
+Format and lint before committing (CI fails on unformatted code or any warning):
+```bash
+cargo fmt
+cargo clippy --all-targets -- -D warnings
 ```
 
 ---

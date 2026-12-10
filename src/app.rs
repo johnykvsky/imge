@@ -1,14 +1,29 @@
-use std::path::{Path, PathBuf};
-use eframe::egui::{self, Key};
+use eframe::egui;
 use image::{DynamicImage, RgbaImage};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
-use crate::dialogs::{ImageInfoModal, LosslessJpegModal, QualityModal, ResizeModal};
-use crate::image_engine::{ImageEngine, JpegLosslessOp, LosslessJpegConfig};
+use crate::actions::{self, Action};
+use crate::dialogs::{DiscardModal, ImageInfoModal, LosslessJpegModal, QualityModal, ResizeModal};
+use crate::image_engine::{ImageEngine, JpegLosslessOp, LosslessJpegConfig, decode_file};
+use crate::paths::parse_image_path;
+use crate::prefetch::Prefetcher;
+use crate::settings::Settings;
 use crate::viewer::ImageViewer;
 
 const SUPPORTED_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif", "ico",
 ];
+
+fn is_fullscreen(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().fullscreen == Some(true))
+}
+
+fn is_supported(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| SUPPORTED_EXTS.contains(&ext.to_lowercase().as_str()))
+}
 
 pub struct ImgeApp {
     pub engine: ImageEngine,
@@ -17,8 +32,19 @@ pub struct ImgeApp {
     pub quality_modal: QualityModal,
     pub info_modal: ImageInfoModal,
     pub lossless_modal: LosslessJpegModal,
+    pub discard_modal: DiscardModal,
 
     texture: Option<egui::TextureHandle>,
+    /// Set when the image changes; the upload happens during the next frame.
+    texture_dirty: bool,
+    prefetch: Prefetcher,
+    settings: Settings,
+    text_pasted: bool,
+    /// Keep re-fitting the image until this time, while the window changes size.
+    refit_until: Option<Instant>,
+    last_title: String,
+    /// Directory and modification time that `dir_files` was read from.
+    dir_scanned: Option<(PathBuf, Option<SystemTime>)>,
     dir_files: Vec<PathBuf>,
     dir_index: Option<usize>,
     status_message: String,
@@ -28,7 +54,7 @@ pub struct ImgeApp {
 }
 
 impl ImgeApp {
-    pub fn new(initial_path: Option<PathBuf>, cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(initial_path: Option<PathBuf>) -> Self {
         let mut app = Self {
             engine: ImageEngine::new(),
             viewer: ImageViewer::new(),
@@ -36,7 +62,15 @@ impl ImgeApp {
             quality_modal: QualityModal::default(),
             info_modal: ImageInfoModal::default(),
             lossless_modal: LosslessJpegModal::default(),
+            discard_modal: DiscardModal::default(),
             texture: None,
+            texture_dirty: false,
+            prefetch: Prefetcher::default(),
+            settings: Settings::load(),
+            text_pasted: false,
+            refit_until: None,
+            last_title: String::new(),
+            dir_scanned: None,
             dir_files: Vec::new(),
             dir_index: None,
             status_message: "Ready".to_string(),
@@ -45,16 +79,16 @@ impl ImgeApp {
             first_frame: true,
         };
 
-        if let Some(path) = initial_path {
-            if path.exists() {
-                app.load_file(&path, &cc.egui_ctx);
-            }
+        if let Some(path) = initial_path
+            && path.exists()
+        {
+            app.load_file(&path);
         }
 
         app
     }
 
-    pub fn load_file(&mut self, path: &Path, ctx: &egui::Context) {
+    pub fn load_file(&mut self, path: &Path) {
         let abs_path = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -63,10 +97,20 @@ impl ImgeApp {
                 .unwrap_or_else(|_| path.to_path_buf())
         };
 
-        match self.engine.load_file(&abs_path) {
-            Ok(()) => {
+        let loaded = match self.prefetch.take(&abs_path) {
+            Some(loaded) => Ok(loaded),
+            None => decode_file(&abs_path),
+        };
+        match loaded {
+            Ok(loaded) => {
+                // Keep the image we are leaving, in case the user goes back.
+                if let Some((old_path, old)) = self.engine.take_pristine() {
+                    self.prefetch.insert(old_path, old);
+                }
+                self.engine.set_loaded(abs_path.clone(), loaded);
                 self.update_directory_list(&abs_path);
-                self.update_texture(ctx);
+                self.prefetch_neighbors();
+                self.update_texture();
                 self.needs_fit = true;
                 let index_info = match (self.dir_index, self.dir_files.len()) {
                     (Some(idx), total) if total > 1 => format!(" [{}/{}]", idx + 1, total),
@@ -80,71 +124,92 @@ impl ImgeApp {
         }
     }
 
-    fn update_directory_list(&mut self, current_path: &Path) {
-        self.dir_files.clear();
-        self.dir_index = None;
-
-        let abs_path = if current_path.is_absolute() {
-            current_path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(current_path))
-                .unwrap_or_else(|_| current_path.to_path_buf())
+    fn prefetch_neighbors(&mut self) {
+        let len = self.dir_files.len();
+        let neighbors: Vec<PathBuf> = match self.dir_index {
+            Some(i) if self.settings.preload && len > 1 => [(i + 1) % len, (i + len - 1) % len]
+                .into_iter()
+                .map(|n| self.dir_files[n].clone())
+                .collect(),
+            _ => Vec::new(),
         };
-
-        if let Some(parent) = abs_path.parent() {
-            if let Ok(entries) = std::fs::read_dir(parent) {
-                let mut files: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| {
-                        let is_file = e
-                            .file_type()
-                            .map(|ft| ft.is_file() || ft.is_symlink())
-                            .unwrap_or(false);
-                        if !is_file {
-                            return false;
-                        }
-                        let p = e.path();
-                        p.extension()
-                            .and_then(|ext| ext.to_str())
-                            .map(|ext| SUPPORTED_EXTS.contains(&ext.to_lowercase().as_str()))
-                            .unwrap_or(false)
-                    })
-                    .map(|e| e.path())
-                    .collect();
-
-                files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-
-                // Fast O(1) in-memory comparison by file_name first
-                if let Some(target_name) = abs_path.file_name() {
-                    self.dir_index = files.iter().position(|p| p.file_name() == Some(target_name));
-                }
-                // Fallback to canonical resolution only if not matched by filename (e.g. symlinks)
-                if self.dir_index.is_none() {
-                    let canon_target = abs_path.canonicalize().unwrap_or_else(|_| abs_path.clone());
-                    self.dir_index = files.iter().position(|p| {
-                        p.canonicalize().unwrap_or_else(|_| p.clone()) == canon_target
-                    });
-                }
-                self.dir_files = files;
-            }
+        self.prefetch.retain(&neighbors);
+        for path in &neighbors {
+            self.prefetch.request(path);
         }
     }
 
-    fn update_texture(&mut self, ctx: &egui::Context) {
-        if let Some(color_img) = self.engine.to_egui_image() {
-            self.texture = Some(ctx.load_texture(
-                "active_image",
-                color_img,
-                egui::TextureOptions::LINEAR,
-            ));
-        } else {
-            self.texture = None;
+    /// Reads the directory of `path`, reusing the previous listing if nothing changed.
+    fn update_directory_list(&mut self, path: &Path) {
+        let Some(parent) = path.parent() else {
+            self.clear_directory_list();
+            return;
+        };
+        let modified = std::fs::metadata(parent).and_then(|m| m.modified()).ok();
+        let scanned = Some((parent.to_path_buf(), modified));
+
+        if modified.is_none() || self.dir_scanned != scanned {
+            self.clear_directory_list();
+            let Ok(entries) = std::fs::read_dir(parent) else {
+                return;
+            };
+            self.dir_files = entries
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_type()
+                        .map(|ft| ft.is_file() || ft.is_symlink())
+                        .unwrap_or(false)
+                })
+                .map(|e| e.path())
+                .filter(|p| is_supported(p))
+                .collect();
+            self.dir_files
+                .sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+            self.dir_scanned = scanned;
         }
+
+        // Fast comparison by file name first
+        self.dir_index = path.file_name().and_then(|name| {
+            self.dir_files
+                .iter()
+                .position(|p| p.file_name() == Some(name))
+        });
+        // Fallback to canonical resolution only if not matched by name (e.g. symlinks)
+        if self.dir_index.is_none() {
+            let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            let target = canon(path);
+            self.dir_index = self.dir_files.iter().position(|p| canon(p) == target);
+        }
+    }
+
+    fn clear_directory_list(&mut self) {
+        self.dir_files.clear();
+        self.dir_index = None;
+        self.dir_scanned = None;
+    }
+
+    fn update_texture(&mut self) {
+        self.texture_dirty = true;
         self.viewer.clear_selection();
     }
 
-    pub fn paste_from_clipboard(&mut self, ctx: &egui::Context) {
+    fn upload_texture(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.texture_dirty) {
+            return;
+        }
+        let max_side = ctx.input(|i| i.max_texture_side);
+        // Mipmaps keep zoomed-out images smooth.
+        let options = egui::TextureOptions {
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+            ..egui::TextureOptions::LINEAR
+        };
+        self.texture = self
+            .engine
+            .to_display_image(max_side)
+            .map(|img| ctx.load_texture("active_image", img, options));
+    }
+
+    pub fn paste_from_clipboard(&mut self) {
         let Ok(mut clipboard) = arboard::Clipboard::new() else {
             self.status_message = "Failed to access clipboard".to_string();
             return;
@@ -157,9 +222,8 @@ impl ImgeApp {
             if let Some(rgba) = RgbaImage::from_raw(w, h, img_data.bytes.into_owned()) {
                 let dyn_img = DynamicImage::ImageRgba8(rgba);
                 self.engine.load_dynamic_image(dyn_img, None);
-                self.dir_files.clear();
-                self.dir_index = None;
-                self.update_texture(ctx);
+                self.clear_directory_list();
+                self.update_texture();
                 self.needs_fit = true;
                 self.status_message = "Pasted image from clipboard".to_string();
                 return;
@@ -170,24 +234,12 @@ impl ImgeApp {
         // (common when copying an image file from Double Commander, Dolphin, or terminal)
         if let Ok(text) = clipboard.get_text() {
             for line in text.lines() {
-                let clean = line.trim();
-                let path_str = if let Some(stripped) = clean.strip_prefix("file://") {
-                    stripped
-                } else {
-                    clean
-                };
-                let path = PathBuf::from(path_str);
-                if path.is_file() {
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    if SUPPORTED_EXTS.contains(&ext.as_str()) {
-                        self.load_file(&path, ctx);
-                        self.status_message = format!("Pasted from clipboard: {}", self.engine.file_name());
-                        return;
-                    }
+                let path = parse_image_path(line.trim());
+                if path.is_file() && is_supported(&path) {
+                    self.load_file(&path);
+                    self.status_message =
+                        format!("Pasted from clipboard: {}", self.engine.file_name());
+                    return;
                 }
             }
         }
@@ -205,7 +257,10 @@ impl ImgeApp {
                     let cropped = img.crop_imm(x, y, clamped_w, clamped_h);
                     (
                         cropped.to_rgba8(),
-                        format!("Copied selection ({} × {} px) to clipboard", clamped_w, clamped_h),
+                        format!(
+                            "Copied selection ({} × {} px) to clipboard",
+                            clamped_w, clamped_h
+                        ),
                     )
                 } else {
                     (img.to_rgba8(), "Copied image to clipboard".to_string())
@@ -288,10 +343,18 @@ impl ImgeApp {
     }
 
     pub fn save_current(&mut self) {
-        if let Some(ref path) = self.engine.file_path.clone() {
-            self.perform_save(path, 90);
-        } else {
+        let Some(path) = self.engine.file_path.clone() else {
             self.save_as();
+            return;
+        };
+        if !self.engine.is_modified && path.exists() {
+            // Re-encoding an unchanged JPEG would only lose quality.
+            self.status_message = "No changes to save".to_string();
+        } else if self.engine.is_jpeg_file() {
+            // Overwriting a JPEG recompresses it, so let the user pick the quality.
+            self.quality_modal.open(path);
+        } else {
+            self.perform_save(&path, 90);
         }
     }
 
@@ -307,339 +370,208 @@ impl ImgeApp {
         }
     }
 
-    pub fn crop_to_selection(&mut self, ctx: &egui::Context) {
-        if let Some([x, y, w, h]) = self.viewer.selection {
-            if self.engine.crop(x, y, w, h) {
-                self.update_texture(ctx);
-                self.needs_fit = true;
-                self.status_message = format!("Cropped to {w} × {h} px");
-            }
+    pub fn crop_to_selection(&mut self) {
+        if let Some([x, y, w, h]) = self.viewer.selection
+            && self.engine.crop(x, y, w, h)
+        {
+            self.update_texture();
+            self.needs_fit = true;
+            self.status_message = format!("Cropped to {w} × {h} px");
         }
     }
 
-    pub fn next_image(&mut self, ctx: &egui::Context) {
-        if self.dir_files.is_empty() {
+    /// Loads the image `step` places away in the current directory.
+    fn browse(&mut self, step: isize) {
+        let len = self.dir_files.len() as isize;
+        if len == 0 {
             return;
         }
-        let next_idx = match self.dir_index {
-            Some(i) => (i + 1) % self.dir_files.len(),
+        let next = match self.dir_index {
+            Some(i) => (i as isize + step).rem_euclid(len),
             None => 0,
         };
-        let path = self.dir_files[next_idx].clone();
-        self.load_file(&path, ctx);
+        let path = self.dir_files[next as usize].clone();
+        self.load_file(&path);
     }
 
-    pub fn prev_image(&mut self, ctx: &egui::Context) {
-        if self.dir_files.is_empty() {
-            return;
+    /// Shows the status message and refreshes the canvas after a successful edit.
+    fn edited(&mut self, changed: bool, message: &str) {
+        if changed {
+            self.update_texture();
+            self.status_message = message.to_string();
         }
-        let prev_idx = match self.dir_index {
-            Some(i) => (i + self.dir_files.len() - 1) % self.dir_files.len(),
-            None => 0,
+    }
+
+    /// Runs an action, first asking for confirmation if it would lose unsaved changes.
+    pub fn perform(&mut self, action: Action, ctx: &egui::Context) {
+        let action = match action {
+            Action::Escape if self.viewer.selection.is_some() => Action::ClearSelection,
+            Action::Escape if is_fullscreen(ctx) => Action::ToggleFullscreen,
+            Action::Escape => Action::Quit,
+            Action::Next | Action::Prev if self.dir_files.is_empty() => return,
+            other => other,
         };
-        let path = self.dir_files[prev_idx].clone();
-        self.load_file(&path, ctx);
+        if self.engine.is_modified && action.discards_image() {
+            self.discard_modal.open(action);
+            ctx.request_repaint();
+        } else {
+            self.run(action, ctx);
+        }
     }
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.resize_modal.is_open || self.quality_modal.is_open {
-            return;
+    fn run(&mut self, action: Action, ctx: &egui::Context) {
+        match action {
+            Action::Open => {
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter("Images", SUPPORTED_EXTS)
+                    .pick_file()
+                {
+                    self.load_file(&file);
+                }
+            }
+            Action::Load(path) => self.load_file(&path),
+            Action::Paste => self.paste_from_clipboard(),
+            Action::Copy => self.copy_to_clipboard(),
+            Action::Save => self.save_current(),
+            Action::SaveAs => self.save_as(),
+            Action::Undo => {
+                let changed = self.engine.undo();
+                self.edited(changed, "Undo");
+            }
+            Action::Redo => {
+                let changed = self.engine.redo();
+                self.edited(changed, "Redo");
+            }
+            Action::Resize => {
+                if self.engine.has_image() {
+                    let (w, h) = self.engine.dimensions();
+                    self.resize_modal.open(w, h);
+                }
+            }
+            Action::Crop => self.crop_to_selection(),
+            Action::ClearSelection => self.viewer.clear_selection(),
+            Action::RotateCw => {
+                let changed = self.engine.rotate_cw();
+                self.edited(changed, "Rotated 90° CW");
+            }
+            Action::RotateCcw => {
+                let changed = self.engine.rotate_ccw();
+                self.edited(changed, "Rotated 90° CCW");
+            }
+            Action::FlipH => {
+                let changed = self.engine.flip_h();
+                self.edited(changed, "Flipped horizontally");
+            }
+            Action::FlipV => {
+                let changed = self.engine.flip_v();
+                self.edited(changed, "Flipped vertically");
+            }
+            Action::Lossless(op) => self.apply_direct_lossless_op(op),
+            Action::LosslessDialog => self.open_lossless_dialog(),
+            Action::Info => {
+                if self.engine.has_image() {
+                    let meta = self.engine.get_metadata();
+                    self.info_modal.open(meta);
+                }
+            }
+            Action::ZoomIn => self.viewer.zoom_in(),
+            Action::ZoomOut => self.viewer.zoom_out(),
+            Action::Zoom100 => self.viewer.set_zoom_100(),
+            Action::ZoomFit => self.needs_fit = true,
+            Action::TogglePreload => self.toggle_preload(),
+            Action::ToggleFullscreen => {
+                let enable = !is_fullscreen(ctx);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enable));
+                self.refit_until = Some(Instant::now() + Duration::from_millis(300));
+            }
+            Action::Next => self.browse(1),
+            Action::Prev => self.browse(-1),
+            // `perform` resolves Escape into a more specific action.
+            Action::Escape => {}
+            Action::Quit => std::process::exit(0),
         }
+        ctx.request_repaint();
+    }
 
-        let mut do_open = false;
-        let mut do_paste = false;
-        let mut do_copy = false;
-        let mut do_save = false;
-        let mut do_save_as = false;
-        let mut do_resize = false;
-        let mut do_undo = false;
-        let mut do_redo = false;
-        let mut do_rotate_cw = false;
-        let mut do_rotate_ccw = false;
-        let mut do_flip_h = false;
-        let mut do_flip_v = false;
-        let mut do_crop = false;
-        let mut do_quit = false;
-        let mut do_escape = false;
-        let mut do_zoom_100 = false;
-        let mut do_zoom_fit = false;
-        let mut do_zoom_in = false;
-        let mut do_zoom_out = false;
-        let mut do_next = false;
-        let mut do_prev = false;
-        let mut do_info = false;
-        let mut do_lossless_dialog = false;
+    fn toggle_preload(&mut self) {
+        self.settings.preload = !self.settings.preload;
+        // Starts preloading, or frees the cached images.
+        self.prefetch_neighbors();
+        let state = if self.settings.preload { "on" } else { "off" };
+        self.status_message = match self.settings.save() {
+            Ok(()) => format!("Image preloading {state}"),
+            Err(e) => format!("Image preloading {state} (could not save setting: {e})"),
+        };
+    }
 
-        // 1. Collect key actions inside ctx.input without performing heavy operations
-        ctx.input(|i| {
-            if i.modifiers.ctrl && i.key_pressed(Key::O) {
-                do_open = true;
-            }
-
-            // Paste detection:
-            // egui-winit consumes Ctrl+V internally and emits Event::Paste(text), or
-            // swallows it when the clipboard contains an image (calling smithay text load, which fails).
-            // On key release, Event::Key with pressed=false is pushed.
-            let is_paste = (i.modifiers.ctrl && i.key_pressed(Key::V))
-                || (i.modifiers.shift && i.key_pressed(Key::Insert))
-                || i.key_pressed(Key::Paste)
-                || i.events.iter().any(|e| {
-                    matches!(e, egui::Event::Paste(_))
-                        || matches!(
-                            e,
-                            egui::Event::Key {
-                                key: Key::V,
-                                pressed: false,
-                                modifiers,
-                                ..
-                            } if modifiers.ctrl || modifiers.command
-                        )
-                        || matches!(
-                            e,
-                            egui::Event::Key {
-                                key: Key::Insert,
-                                pressed: false,
-                                modifiers,
-                                ..
-                            } if modifiers.shift
-                        )
-                });
-            if is_paste {
-                do_paste = true;
-            }
-
-            // Copy detection:
-            // egui-winit consumes Ctrl+C internally and emits Event::Copy instead of standard Key::C pressed.
-            let is_copy = (i.modifiers.ctrl && i.key_pressed(Key::C))
-                || (i.modifiers.ctrl && i.key_pressed(Key::Insert))
-                || i.key_pressed(Key::Copy)
-                || i.events.iter().any(|e| {
-                    matches!(e, egui::Event::Copy)
-                        || matches!(
-                            e,
-                            egui::Event::Key {
-                                key: Key::C,
-                                pressed: false,
-                                modifiers,
-                                ..
-                            } if modifiers.ctrl || modifiers.command
-                        )
-                });
-            if is_copy {
-                do_copy = true;
-            }
-
-            if i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::S) {
-                do_save = true;
-            }
-            if i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::S) {
-                do_save_as = true;
-            }
-            if i.modifiers.ctrl && i.key_pressed(Key::R) {
-                do_resize = true;
-            }
-            if i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::Z) {
-                do_undo = true;
-            }
-            if (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::Z))
-                || (i.modifiers.ctrl && i.key_pressed(Key::Y))
-            {
-                do_redo = true;
-            }
-            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::R) {
-                do_rotate_cw = true;
-            }
-            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::L) {
-                do_rotate_ccw = true;
-            }
-            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::H) {
-                do_flip_h = true;
-            }
-            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::V) {
-                do_flip_v = true;
-            }
-            if i.key_pressed(Key::Enter) {
-                do_crop = true;
-            }
-            if i.modifiers.ctrl && i.key_pressed(Key::Q) {
-                do_quit = true;
-            }
-            if i.key_pressed(Key::Escape) {
-                do_escape = true;
-            }
-            if i.key_pressed(Key::Num1) || (i.modifiers.ctrl && i.key_pressed(Key::Num0)) {
-                do_zoom_100 = true;
-            }
-            if !i.modifiers.ctrl && i.key_pressed(Key::F) {
-                do_zoom_fit = true;
-            }
-            if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
-                do_zoom_in = true;
-            }
-            if i.key_pressed(Key::Minus) {
-                do_zoom_out = true;
-            }
-            if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::Space) {
-                do_next = true;
-            }
-            if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::Backspace) {
-                do_prev = true;
-            }
-            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::I) {
-                do_info = true;
-            }
-            if i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::J) {
-                do_lossless_dialog = true;
-            }
-        });
-
-        // If a modal is open, let Escape close it and prevent background shortcut execution
-        let modal_open = self.resize_modal.is_open
+    fn modal_open(&self) -> bool {
+        self.resize_modal.is_open
             || self.quality_modal.is_open
             || self.info_modal.is_open
-            || self.lossless_modal.is_open;
-        if modal_open {
-            if do_escape {
-                self.resize_modal.is_open = false;
-                self.quality_modal.is_open = false;
-                self.info_modal.is_open = false;
-                self.lossless_modal.is_open = false;
-            }
-            return;
+            || self.lossless_modal.is_open
+            || self.discard_modal.is_open()
+    }
+
+    /// Draws the open dialogs and applies whatever they were confirmed with.
+    fn show_modals(&mut self, ctx: &egui::Context) {
+        self.resize_modal.show(ctx);
+        if let Some((w, h, filter)) = self.resize_modal.should_apply.take()
+            && self.engine.resize(w, h, filter)
+        {
+            self.update_texture();
+            self.needs_fit = true;
+            self.status_message = format!("Resized to {w} × {h} px");
         }
 
-        // 2. Safely execute actions OUTSIDE ctx.input lock
-        if do_quit {
-            std::process::exit(0);
+        self.quality_modal.show(ctx);
+        if let Some((path, quality)) = self.quality_modal.should_apply.take() {
+            self.perform_save(&path, quality);
         }
-        if do_escape {
-            if self.viewer.selection.is_some() {
-                self.viewer.clear_selection();
-            } else {
-                std::process::exit(0);
-            }
+
+        self.info_modal.show(ctx);
+
+        self.lossless_modal.show(ctx);
+        if let Some(config) = self.lossless_modal.should_apply.take() {
+            self.apply_lossless(&config);
         }
-        if do_open {
-            if let Some(file) = rfd::FileDialog::new()
-                .add_filter("Images", SUPPORTED_EXTS)
-                .pick_file()
-            {
-                self.load_file(&file, ctx);
-            }
-        }
-        if do_paste {
-            self.paste_from_clipboard(ctx);
-        }
-        if do_copy {
-            self.copy_to_clipboard();
-        }
-        if do_save {
-            self.save_current();
-        }
-        if do_save_as {
-            self.save_as();
-        }
-        if do_resize {
-            if self.engine.has_image() {
-                let (w, h) = self.engine.dimensions();
-                self.resize_modal.open(w, h);
-            }
-        }
-        if do_undo {
-            if self.engine.undo() {
-                self.update_texture(ctx);
-                self.status_message = "Undo".to_string();
-            }
-        }
-        if do_redo {
-            if self.engine.redo() {
-                self.update_texture(ctx);
-                self.status_message = "Redo".to_string();
-            }
-        }
-        if do_rotate_cw {
-            if self.engine.rotate_cw() {
-                self.update_texture(ctx);
-                self.status_message = "Rotated 90° CW".to_string();
-            }
-        }
-        if do_rotate_ccw {
-            if self.engine.rotate_ccw() {
-                self.update_texture(ctx);
-                self.status_message = "Rotated 90° CCW".to_string();
-            }
-        }
-        if do_flip_h {
-            if self.engine.flip_h() {
-                self.update_texture(ctx);
-                self.status_message = "Flipped horizontally".to_string();
-            }
-        }
-        if do_flip_v {
-            if self.engine.flip_v() {
-                self.update_texture(ctx);
-                self.status_message = "Flipped vertically".to_string();
-            }
-        }
-        if do_crop {
-            self.crop_to_selection(ctx);
-        }
-        if do_zoom_100 {
-            self.viewer.set_zoom_100();
-        }
-        if do_zoom_fit {
-            self.needs_fit = true;
-        }
-        if do_zoom_in {
-            self.viewer.zoom_in();
-        }
-        if do_zoom_out {
-            self.viewer.zoom_out();
-        }
-        if do_next {
-            self.next_image(ctx);
-        }
-        if do_prev {
-            self.prev_image(ctx);
-        }
-        if do_info {
-            let meta = self.engine.get_metadata();
-            self.info_modal.open(meta);
-        }
-        if do_lossless_dialog {
-            self.lossless_modal.open(
-                self.engine.is_jpeg_file(),
-                self.engine.is_modified,
-                self.engine.file_path.clone(),
-            );
+
+        if let Some(action) = self.discard_modal.show(ctx) {
+            self.run(action, ctx);
         }
     }
 
-    fn apply_direct_lossless_op(&mut self, op: JpegLosslessOp, ctx: &egui::Context) {
+    fn open_lossless_dialog(&mut self) {
+        self.lossless_modal.open(
+            self.engine.is_jpeg_file(),
+            self.engine.is_modified,
+            self.engine.file_path.clone(),
+        );
+    }
+
+    fn apply_direct_lossless_op(&mut self, op: JpegLosslessOp) {
         if !self.engine.is_jpeg_file() {
             self.status_message = "JPG Lossless operations require a JPEG file.".to_string();
             return;
         }
         if self.engine.is_modified {
-            self.lossless_modal.open(
-                true,
-                true,
-                self.engine.file_path.clone(),
-            );
+            self.open_lossless_dialog();
             self.lossless_modal.op = op;
             return;
         }
-        let config = LosslessJpegConfig {
+        self.apply_lossless(&LosslessJpegConfig {
             op,
             create_backup: false,
             trim_partial_mcu: false,
             reset_exif_orientation: true,
             destination_path: None,
-        };
-        let op_desc = op.description();
-        match self.engine.apply_lossless_jpeg_transform(&config) {
+        });
+    }
+
+    fn apply_lossless(&mut self, config: &LosslessJpegConfig) {
+        let op_desc = config.op.description();
+        match self.engine.apply_lossless_jpeg_transform(config) {
             Ok(target_path) => {
-                self.load_file(&target_path, ctx);
+                self.load_file(&target_path);
                 self.status_message = format!("Losslessly transformed ({op_desc})");
             }
             Err(e) => {
@@ -650,13 +582,192 @@ impl ImgeApp {
 
     fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        for file in dropped {
-            if let Some(ref path) = file.path {
-                if path.is_file() {
-                    self.load_file(path, ctx);
-                    break;
-                }
+        if let Some(path) = dropped
+            .into_iter()
+            .filter_map(|f| f.path)
+            .find(|p| p.is_file())
+        {
+            self.perform(Action::Load(path), ctx);
+        }
+    }
+
+    fn menu_bar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let has_image = self.engine.has_image();
+        let has_selection = self.viewer.selection.is_some();
+        let has_files = !self.dir_files.is_empty();
+        let copy_label = if has_selection {
+            "Copy Selection (Ctrl+C)"
+        } else {
+            "Copy (Ctrl+C)"
+        };
+
+        // A menu entry that queues its action and closes the menu.
+        let mut item = |ui: &mut egui::Ui, enabled: bool, label: &str, action: Action| {
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                actions.push(action);
+                ui.close_menu();
             }
+        };
+
+        egui::menu::bar(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                item(ui, true, "Open... (Ctrl+O)", Action::Open);
+                item(ui, true, "Paste (Ctrl+V)", Action::Paste);
+                item(ui, has_image, copy_label, Action::Copy);
+                ui.separator();
+                item(ui, has_image, "Save (Ctrl+S)", Action::Save);
+                item(ui, has_image, "Save As... (Ctrl+Shift+S)", Action::SaveAs);
+                ui.separator();
+                item(ui, has_files, "Previous Image (Left)", Action::Prev);
+                item(ui, has_files, "Next Image (Right)", Action::Next);
+                ui.separator();
+                item(ui, true, "Exit (Esc / Ctrl+Q)", Action::Quit);
+            });
+
+            ui.menu_button("Edit", |ui| {
+                item(ui, self.engine.can_undo(), "Undo (Ctrl+Z)", Action::Undo);
+                item(ui, self.engine.can_redo(), "Redo (Ctrl+Y)", Action::Redo);
+                ui.separator();
+                item(ui, has_image, copy_label, Action::Copy);
+                item(ui, true, "Paste (Ctrl+V)", Action::Paste);
+                ui.separator();
+                item(ui, has_selection, "Crop to Selection (Enter)", Action::Crop);
+                item(
+                    ui,
+                    has_selection,
+                    "Clear Selection (Esc)",
+                    Action::ClearSelection,
+                );
+            });
+
+            ui.menu_button("Image", |ui| {
+                item(ui, has_image, "Image Information... (I)", Action::Info);
+                ui.separator();
+                item(ui, has_image, "Resize... (Ctrl+R)", Action::Resize);
+                ui.separator();
+                item(ui, has_image, "Rotate 90° CW (R)", Action::RotateCw);
+                item(ui, has_image, "Rotate 90° CCW (L)", Action::RotateCcw);
+                item(ui, has_image, "Flip Horizontal (H)", Action::FlipH);
+                item(ui, has_image, "Flip Vertical (V)", Action::FlipV);
+                ui.separator();
+                ui.menu_button("JPG Lossless Operations", |ui| {
+                    let is_jpeg = self.engine.is_jpeg_file();
+                    let lossless = Action::Lossless;
+                    item(
+                        ui,
+                        is_jpeg,
+                        "⟳ Rotate 90° CW (Lossless)",
+                        lossless(JpegLosslessOp::Rot90),
+                    );
+                    item(
+                        ui,
+                        is_jpeg,
+                        "⟲ Rotate 90° CCW (Lossless)",
+                        lossless(JpegLosslessOp::Rot270),
+                    );
+                    item(
+                        ui,
+                        is_jpeg,
+                        "↷ Rotate 180° (Lossless)",
+                        lossless(JpegLosslessOp::Rot180),
+                    );
+                    ui.separator();
+                    item(
+                        ui,
+                        is_jpeg,
+                        "⇄ Flip Horizontal (Lossless)",
+                        lossless(JpegLosslessOp::Hflip),
+                    );
+                    item(
+                        ui,
+                        is_jpeg,
+                        "⇅ Flip Vertical (Lossless)",
+                        lossless(JpegLosslessOp::Vflip),
+                    );
+                    ui.separator();
+                    item(
+                        ui,
+                        true,
+                        "Lossless Options Dialog... (Shift+J)",
+                        Action::LosslessDialog,
+                    );
+                });
+            });
+
+            ui.menu_button("View", |ui| {
+                item(ui, true, "Zoom In (+)", Action::ZoomIn);
+                item(ui, true, "Zoom Out (-)", Action::ZoomOut);
+                item(ui, true, "100% Actual Size (1)", Action::Zoom100);
+                item(ui, true, "Fit to Window (F)", Action::ZoomFit);
+                item(ui, true, "Fullscreen (F11)", Action::ToggleFullscreen);
+                ui.separator();
+                let preload_label = if self.settings.preload {
+                    "Preload Adjacent Images: On"
+                } else {
+                    "Preload Adjacent Images: Off"
+                };
+                item(ui, true, preload_label, Action::TogglePreload);
+            });
+
+            ui.menu_button("Help", |ui| {
+                ui.label(egui::RichText::new(format!("imge v{}", env!("CARGO_PKG_VERSION"))).strong());
+                ui.label("A fast, lightweight image manipulation and viewing desktop app inspired by IrfanView.");
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).weak());
+            });
+        });
+    }
+
+    fn toolbar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let has_image = self.engine.has_image();
+        let mut button = |ui: &mut egui::Ui, enabled: bool, label: &str, action: Action| {
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                actions.push(action);
+            }
+        };
+
+        ui.horizontal(|ui| {
+            button(ui, true, "📂 Open", Action::Open);
+            button(ui, true, "📋 Paste", Action::Paste);
+            button(ui, has_image, "💾 Save", Action::Save);
+            ui.separator();
+            button(ui, self.engine.can_undo(), "↩ Undo", Action::Undo);
+            button(ui, self.engine.can_redo(), "↪ Redo", Action::Redo);
+            ui.separator();
+            button(ui, has_image, "📐 Resize", Action::Resize);
+            button(ui, self.viewer.selection.is_some(), "✂ Crop", Action::Crop);
+            button(ui, has_image, "⟳ Rotate", Action::RotateCw);
+            button(ui, has_image, "⇄ Flip", Action::FlipH);
+            ui.separator();
+            button(ui, true, "1:1", Action::Zoom100);
+            button(ui, true, "Fit", Action::ZoomFit);
+            ui.separator();
+            button(ui, has_image, "ℹ Info", Action::Info);
+        });
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let version = env!("CARGO_PKG_VERSION");
+        let title = if self.engine.has_image() {
+            let mod_prefix = if self.engine.is_modified { "* " } else { "" };
+            let (w, h) = self.engine.dimensions();
+            let dir_info = match (self.dir_index, self.dir_files.len()) {
+                (Some(idx), total) if total > 1 => format!(" [{}/{}]", idx + 1, total),
+                _ => String::new(),
+            };
+            format!(
+                "{mod_prefix}{}{dir_info} ({w}×{h}) - imge v{version}",
+                self.engine.file_name()
+            )
+        } else {
+            format!("imge v{version}")
+        };
+        // Every viewport command schedules a repaint, so only send actual changes.
+        if title != self.last_title {
+            self.last_title.clone_from(&title);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
     }
 }
@@ -664,7 +775,12 @@ impl ImgeApp {
 impl eframe::App for ImgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) {
-            std::process::exit(0);
+            if self.engine.is_modified {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.perform(Action::Quit, ctx);
+            } else {
+                std::process::exit(0);
+            }
         }
 
         if self.focus_frames > 0 {
@@ -678,362 +794,100 @@ impl eframe::App for ImgeApp {
             }
         }
 
-        self.handle_shortcuts(ctx);
+        // A key press goes either to the open dialog or to the shortcuts, never both.
+        if self.modal_open() {
+            self.show_modals(ctx);
+        } else {
+            let pressed = ctx.input(|i| actions::from_input(i, &mut self.text_pasted));
+            for action in pressed {
+                self.perform(action, ctx);
+                if self.modal_open() {
+                    ctx.request_repaint();
+                    break;
+                }
+            }
+        }
         self.handle_drag_and_drop(ctx);
 
-        if self.viewer.crop_requested {
-            self.viewer.crop_requested = false;
-            self.crop_to_selection(ctx);
+        if std::mem::take(&mut self.viewer.crop_requested) {
+            self.crop_to_selection();
         }
 
-        // Apply modals
-        self.resize_modal.show(ctx);
-        if let Some((w, h, filter)) = self.resize_modal.should_apply.take() {
-            if self.engine.resize(w, h, filter) {
-                self.update_texture(ctx);
-                self.needs_fit = true;
-                self.status_message = format!("Resized to {w} × {h} px");
+        // Fullscreen shows only the image.
+        let fullscreen = is_fullscreen(ctx);
+        if !fullscreen {
+            // Top Menu & Toolbar Panel
+            let mut clicked = Vec::new();
+            egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
+                self.menu_bar(ui, &mut clicked);
+                self.toolbar(ui, &mut clicked);
+            });
+            for action in clicked {
+                self.perform(action, ctx);
             }
-        }
 
-        self.quality_modal.show(ctx);
-        if let Some((path, quality)) = self.quality_modal.should_apply.take() {
-            self.perform_save(&path, quality);
-        }
+            // Bottom Status Bar
+            egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(&self.status_message);
 
-        self.info_modal.show(ctx);
-
-        self.lossless_modal.show(ctx);
-        if let Some(config) = self.lossless_modal.should_apply.take() {
-            let op_desc = config.op.description();
-            match self.engine.apply_lossless_jpeg_transform(&config) {
-                Ok(target_path) => {
-                    self.load_file(&target_path, ctx);
-                    self.status_message = format!("Losslessly transformed ({op_desc})");
-                }
-                Err(e) => {
-                    self.status_message = format!("Lossless transform error: {e}");
-                }
-            }
-        }
-
-        // Top Menu & Toolbar Panel
-        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("Open... (Ctrl+O)").clicked() {
-                        if let Some(file) = rfd::FileDialog::new()
-                            .add_filter("Images", SUPPORTED_EXTS)
-                            .pick_file()
-                        {
-                            self.load_file(&file, ctx);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(bytes) = self.engine.file_size_bytes() {
+                            let size_str = if bytes < 1024 {
+                                format!("{bytes} B")
+                            } else if bytes < 1024 * 1024 {
+                                format!("{:.1} KB", bytes as f64 / 1024.0)
+                            } else {
+                                format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+                            };
+                            ui.label(size_str);
+                            ui.separator();
                         }
-                        ui.close_menu();
-                    }
-                    if ui.button("Paste (Ctrl+V)").clicked() {
-                        self.paste_from_clipboard(ctx);
-                        ui.close_menu();
-                    }
-                    let copy_label = if self.viewer.selection.is_some() {
-                        "Copy Selection (Ctrl+C)"
-                    } else {
-                        "Copy (Ctrl+C)"
-                    };
-                    if ui.add_enabled(self.engine.has_image(), egui::Button::new(copy_label)).clicked() {
-                        self.copy_to_clipboard();
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.add_enabled(self.engine.has_image(), egui::Button::new("Save (Ctrl+S)")).clicked() {
-                        self.save_current();
-                        ui.close_menu();
-                    }
-                    if ui.add_enabled(self.engine.has_image(), egui::Button::new("Save As... (Ctrl+Shift+S)")).clicked() {
-                        self.save_as();
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.add_enabled(!self.dir_files.is_empty(), egui::Button::new("Previous Image (Left)")).clicked() {
-                        self.prev_image(ctx);
-                        ui.close_menu();
-                    }
-                    if ui.add_enabled(!self.dir_files.is_empty(), egui::Button::new("Next Image (Right)")).clicked() {
-                        self.next_image(ctx);
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Exit (Esc / Ctrl+Q)").clicked() {
-                        std::process::exit(0);
-                    }
-                });
 
-                ui.menu_button("Edit", |ui| {
-                    if ui.add_enabled(self.engine.can_undo(), egui::Button::new("Undo (Ctrl+Z)")).clicked() {
-                        if self.engine.undo() {
-                            self.update_texture(ctx);
-                            self.status_message = "Undo".to_string();
-                        }
-                        ui.close_menu();
-                    }
-                    if ui.add_enabled(self.engine.can_redo(), egui::Button::new("Redo (Ctrl+Y)")).clicked() {
-                        if self.engine.redo() {
-                            self.update_texture(ctx);
-                            self.status_message = "Redo".to_string();
-                        }
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    let edit_copy_label = if self.viewer.selection.is_some() {
-                        "Copy Selection (Ctrl+C)"
-                    } else {
-                        "Copy (Ctrl+C)"
-                    };
-                    if ui.add_enabled(self.engine.has_image(), egui::Button::new(edit_copy_label)).clicked() {
-                        self.copy_to_clipboard();
-                        ui.close_menu();
-                    }
-                    if ui.button("Paste (Ctrl+V)").clicked() {
-                        self.paste_from_clipboard(ctx);
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.add_enabled(self.viewer.selection.is_some(), egui::Button::new("Crop to Selection (Enter)")).clicked() {
-                        self.crop_to_selection(ctx);
-                        ui.close_menu();
-                    }
-                    if ui.add_enabled(self.viewer.selection.is_some(), egui::Button::new("Clear Selection (Esc)")).clicked() {
-                        self.viewer.clear_selection();
-                        ui.close_menu();
-                    }
-                });
+                        let zoom_pct = (self.viewer.zoom * 100.0).round() as i32;
+                        ui.label(format!("{zoom_pct}%"));
+                        ui.separator();
 
-                ui.menu_button("Image", |ui| {
-                    if ui.add_enabled(self.engine.has_image(), egui::Button::new("Image Information... (I)")).clicked() {
-                        let meta = self.engine.get_metadata();
-                        self.info_modal.open(meta);
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.add_enabled(self.engine.has_image(), egui::Button::new("Resize... (Ctrl+R)")).clicked() {
                         let (w, h) = self.engine.dimensions();
-                        self.resize_modal.open(w, h);
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.add_enabled(self.engine.has_image(), egui::Button::new("Rotate 90° CW (R)")).clicked() {
-                        if self.engine.rotate_cw() {
-                            self.update_texture(ctx);
+                        if w > 0 && h > 0 {
+                            ui.label(format!("{w} × {h} px"));
+                            ui.separator();
                         }
-                        ui.close_menu();
-                    }
-                    if ui.add_enabled(self.engine.has_image(), egui::Button::new("Rotate 90° CCW (L)")).clicked() {
-                        if self.engine.rotate_ccw() {
-                            self.update_texture(ctx);
-                        }
-                        ui.close_menu();
-                    }
-                    if ui.add_enabled(self.engine.has_image(), egui::Button::new("Flip Horizontal (H)")).clicked() {
-                        if self.engine.flip_h() {
-                            self.update_texture(ctx);
-                        }
-                        ui.close_menu();
-                    }
-                    if ui.add_enabled(self.engine.has_image(), egui::Button::new("Flip Vertical (V)")).clicked() {
-                        if self.engine.flip_v() {
-                            self.update_texture(ctx);
-                        }
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    ui.menu_button("JPG Lossless Operations", |ui| {
-                        let is_jpeg = self.engine.is_jpeg_file();
-                        if ui.add_enabled(is_jpeg, egui::Button::new("⟳ Rotate 90° CW (Lossless)")).clicked() {
-                            self.apply_direct_lossless_op(JpegLosslessOp::Rot90, ctx);
-                            ui.close_menu();
-                        }
-                        if ui.add_enabled(is_jpeg, egui::Button::new("⟲ Rotate 90° CCW (Lossless)")).clicked() {
-                            self.apply_direct_lossless_op(JpegLosslessOp::Rot270, ctx);
-                            ui.close_menu();
-                        }
-                        if ui.add_enabled(is_jpeg, egui::Button::new("↷ Rotate 180° (Lossless)")).clicked() {
-                            self.apply_direct_lossless_op(JpegLosslessOp::Rot180, ctx);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.add_enabled(is_jpeg, egui::Button::new("⇄ Flip Horizontal (Lossless)")).clicked() {
-                            self.apply_direct_lossless_op(JpegLosslessOp::Hflip, ctx);
-                            ui.close_menu();
-                        }
-                        if ui.add_enabled(is_jpeg, egui::Button::new("⇅ Flip Vertical (Lossless)")).clicked() {
-                            self.apply_direct_lossless_op(JpegLosslessOp::Vflip, ctx);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("Lossless Options Dialog... (Shift+J)").clicked() {
-                            self.lossless_modal.open(
-                                self.engine.is_jpeg_file(),
-                                self.engine.is_modified,
-                                self.engine.file_path.clone(),
-                            );
-                            ui.close_menu();
+
+                        if let Some([_, _, sw, sh]) = self.viewer.selection {
+                            ui.label(format!("Selection: {sw} × {sh} px"));
+                            ui.separator();
                         }
                     });
                 });
-
-                ui.menu_button("View", |ui| {
-                    if ui.button("Zoom In (+)").clicked() {
-                        self.viewer.zoom_in();
-                        ui.close_menu();
-                    }
-                    if ui.button("Zoom Out (-)").clicked() {
-                        self.viewer.zoom_out();
-                        ui.close_menu();
-                    }
-                    if ui.button("100% Actual Size (1)").clicked() {
-                        self.viewer.set_zoom_100();
-                        ui.close_menu();
-                    }
-                    if ui.button("Fit to Window (F)").clicked() {
-                        self.needs_fit = true;
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button("Help", |ui| {
-                    ui.label(egui::RichText::new(format!("imge v{}", env!("CARGO_PKG_VERSION"))).strong());
-                    ui.label("A fast, lightweight image manipulation and viewing desktop app inspired by IrfanView.");
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).weak());
-                });
             });
+        }
 
-            // Quick Toolbar
-            ui.horizontal(|ui| {
-                if ui.button("📂 Open").clicked() {
-                    if let Some(file) = rfd::FileDialog::new()
-                        .add_filter("Images", SUPPORTED_EXTS)
-                        .pick_file()
-                    {
-                        self.load_file(&file, ctx);
-                    }
-                }
-                if ui.button("📋 Paste").clicked() {
-                    self.paste_from_clipboard(ctx);
-                }
-                if ui.add_enabled(self.engine.has_image(), egui::Button::new("💾 Save")).clicked() {
-                    self.save_current();
-                }
-
-                ui.separator();
-                if ui.add_enabled(self.engine.can_undo(), egui::Button::new("↩ Undo")).clicked() {
-                    if self.engine.undo() {
-                        self.update_texture(ctx);
-                    }
-                }
-                if ui.add_enabled(self.engine.can_redo(), egui::Button::new("↪ Redo")).clicked() {
-                    if self.engine.redo() {
-                        self.update_texture(ctx);
-                    }
-                }
-
-                ui.separator();
-                if ui.add_enabled(self.engine.has_image(), egui::Button::new("📐 Resize")).clicked() {
-                    let (w, h) = self.engine.dimensions();
-                    self.resize_modal.open(w, h);
-                }
-                if ui.add_enabled(self.viewer.selection.is_some(), egui::Button::new("✂ Crop")).clicked() {
-                    self.crop_to_selection(ctx);
-                }
-                if ui.add_enabled(self.engine.has_image(), egui::Button::new("⟳ Rotate")).clicked() {
-                    if self.engine.rotate_cw() {
-                        self.update_texture(ctx);
-                    }
-                }
-                if ui.add_enabled(self.engine.has_image(), egui::Button::new("⇄ Flip")).clicked() {
-                    if self.engine.flip_h() {
-                        self.update_texture(ctx);
-                    }
-                }
-
-                ui.separator();
-                if ui.button("1:1").clicked() {
-                    self.viewer.set_zoom_100();
-                }
-                if ui.button("Fit").clicked() {
-                    self.needs_fit = true;
-                }
-                ui.separator();
-                if ui.add_enabled(self.engine.has_image(), egui::Button::new("ℹ Info")).clicked() {
-                    let meta = self.engine.get_metadata();
-                    self.info_modal.open(meta);
-                }
-            });
-        });
-
-        // Bottom Status Bar
-        egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(&self.status_message);
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(bytes) = self.engine.file_size_bytes() {
-                        let size_str = if bytes < 1024 {
-                            format!("{bytes} B")
-                        } else if bytes < 1024 * 1024 {
-                            format!("{:.1} KB", bytes as f64 / 1024.0)
-                        } else {
-                            format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-                        };
-                        ui.label(size_str);
-                        ui.separator();
-                    }
-
-                    let zoom_pct = (self.viewer.zoom * 100.0).round() as i32;
-                    ui.label(format!("{zoom_pct}%"));
-                    ui.separator();
-
-                    let (w, h) = self.engine.dimensions();
-                    if w > 0 && h > 0 {
-                        ui.label(format!("{w} × {h} px"));
-                        ui.separator();
-                    }
-
-                    if let Some([_, _, sw, sh]) = self.viewer.selection {
-                        ui.label(format!("Selection: {sw} × {sh} px"));
-                        ui.separator();
-                    }
-                });
-            });
-        });
+        self.upload_texture(ctx);
 
         // Central Image Canvas
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let mut canvas = egui::CentralPanel::default();
+        if fullscreen {
+            canvas = canvas.frame(egui::Frame::NONE);
+        }
+        if self.refit_until.is_some_and(|until| Instant::now() < until) {
+            self.needs_fit = true;
+            ctx.request_repaint();
+        }
+        canvas.show(ctx, |ui| {
             let (w, h) = self.engine.dimensions();
             let tex_id = self.texture.as_ref().map(|t| t.id());
 
             if self.needs_fit && w > 0 && h > 0 {
-                self.viewer.fit_to_viewport(ui.available_rect_before_wrap(), w, h);
+                self.viewer
+                    .fit_to_viewport(ui.available_rect_before_wrap(), w, h);
                 self.needs_fit = false;
             }
 
             self.viewer.ui(ui, tex_id, w, h);
         });
 
-        // Update window title
-        let mod_prefix = if self.engine.is_modified { "* " } else { "" };
-        let (w, h) = self.engine.dimensions();
-        let dir_info = match (self.dir_index, self.dir_files.len()) {
-            (Some(idx), total) if total > 1 => format!(" [{}/{}]", idx + 1, total),
-            _ => String::new(),
-        };
-        let title = if self.engine.has_image() {
-            format!("{mod_prefix}{}{dir_info} ({w}×{h}) - imge v{}", self.engine.file_name(), env!("CARGO_PKG_VERSION"))
-        } else {
-            format!("imge v{}", env!("CARGO_PKG_VERSION"))
-        };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        self.update_title(ctx);
 
         if self.first_frame {
             self.first_frame = false;

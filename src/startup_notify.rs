@@ -46,10 +46,7 @@ fn extract_timestamp(startup_id: &str) -> Option<u32> {
 ///   dismiss the desktop launcher's spinning cursor.
 /// - Sends `_NET_ACTIVE_WINDOW` with source=2 (pager/launcher) to cleanly grant focus
 ///   under compositors enforcing Focus Stealing Prevention (FSP) like Cinnamon (Muffin) and GNOME (Mutter).
-pub fn complete_startup(
-    raw_handle: Option<RawWindowHandle>,
-    startup_id: Option<&str>,
-) {
+pub fn complete_startup(raw_handle: Option<RawWindowHandle>, startup_id: Option<&str>) {
     let Some(raw_handle) = raw_handle else { return };
 
     let window_id: u32 = match raw_handle {
@@ -204,7 +201,11 @@ mod tests {
                 AtomEnum::STRING,
                 b"test_prop",
             );
-            assert!(cookie.is_ok(), "change_property8 failed: {:?}", cookie.err());
+            assert!(
+                cookie.is_ok(),
+                "change_property8 failed: {:?}",
+                cookie.err()
+            );
             let checked = cookie.unwrap().check();
             assert!(checked.is_ok(), "checked failed: {:?}", checked.err());
             conn.flush().unwrap();

@@ -1,6 +1,7 @@
-use std::path::PathBuf;
+use crate::actions::Action;
 use crate::image_engine::{JpegLosslessOp, LosslessJpegConfig, ResizeFilter};
 use eframe::egui;
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ResizeMode {
@@ -79,7 +80,10 @@ impl ResizeModal {
                 });
 
                 ui.separator();
-                ui.label(format!("Original: {} × {} px", self.orig_width, self.orig_height));
+                ui.label(format!(
+                    "Original: {} × {} px",
+                    self.orig_width, self.orig_height
+                ));
 
                 let ratio = if self.orig_height > 0 {
                     self.orig_width as f64 / self.orig_height as f64
@@ -94,7 +98,10 @@ impl ResizeModal {
 
                         ui.horizontal(|ui| {
                             ui.label("Width:");
-                            if ui.add(egui::DragValue::new(&mut w).range(1..=100000).suffix(" px")).changed() {
+                            if ui
+                                .add(egui::DragValue::new(&mut w).range(1..=100000).suffix(" px"))
+                                .changed()
+                            {
                                 self.width = w;
                                 if self.lock_aspect && self.orig_width > 0 {
                                     self.height = (w as f64 / ratio).round().max(1.0) as u32;
@@ -105,7 +112,10 @@ impl ResizeModal {
 
                         ui.horizontal(|ui| {
                             ui.label("Height:");
-                            if ui.add(egui::DragValue::new(&mut h).range(1..=100000).suffix(" px")).changed() {
+                            if ui
+                                .add(egui::DragValue::new(&mut h).range(1..=100000).suffix(" px"))
+                                .changed()
+                            {
                                 self.height = h;
                                 if self.lock_aspect && self.orig_height > 0 {
                                     self.width = (h as f64 * ratio).round().max(1.0) as u32;
@@ -118,11 +128,21 @@ impl ResizeModal {
                         let mut p = self.percentage;
                         ui.horizontal(|ui| {
                             ui.label("Scale:");
-                            if ui.add(egui::DragValue::new(&mut p).range(1.0..=1000.0).speed(1.0).suffix(" %")).changed() {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut p)
+                                        .range(1.0..=1000.0)
+                                        .speed(1.0)
+                                        .suffix(" %"),
+                                )
+                                .changed()
+                            {
                                 self.percentage = p;
                                 let factor = p / 100.0;
-                                self.width = (self.orig_width as f64 * factor).round().max(1.0) as u32;
-                                self.height = (self.orig_height as f64 * factor).round().max(1.0) as u32;
+                                self.width =
+                                    (self.orig_width as f64 * factor).round().max(1.0) as u32;
+                                self.height =
+                                    (self.orig_height as f64 * factor).round().max(1.0) as u32;
                             }
                         });
                     }
@@ -137,7 +157,8 @@ impl ResizeModal {
                             self.percentage = pct as f64;
                             let factor = pct as f64 / 100.0;
                             self.width = (self.orig_width as f64 * factor).round().max(1.0) as u32;
-                            self.height = (self.orig_height as f64 * factor).round().max(1.0) as u32;
+                            self.height =
+                                (self.orig_height as f64 * factor).round().max(1.0) as u32;
                         }
                     }
                 });
@@ -153,10 +174,26 @@ impl ResizeModal {
                             ResizeFilter::Nearest => "Nearest Neighbor (Pixel Art)",
                         })
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.filter, ResizeFilter::Lanczos3, "Lanczos3 (High Quality)");
-                            ui.selectable_value(&mut self.filter, ResizeFilter::CatmullRom, "Catmull-Rom (Smooth)");
-                            ui.selectable_value(&mut self.filter, ResizeFilter::Triangle, "Triangle (Bilinear)");
-                            ui.selectable_value(&mut self.filter, ResizeFilter::Nearest, "Nearest Neighbor (Pixel Art)");
+                            ui.selectable_value(
+                                &mut self.filter,
+                                ResizeFilter::Lanczos3,
+                                "Lanczos3 (High Quality)",
+                            );
+                            ui.selectable_value(
+                                &mut self.filter,
+                                ResizeFilter::CatmullRom,
+                                "Catmull-Rom (Smooth)",
+                            );
+                            ui.selectable_value(
+                                &mut self.filter,
+                                ResizeFilter::Triangle,
+                                "Triangle (Bilinear)",
+                            );
+                            ui.selectable_value(
+                                &mut self.filter,
+                                ResizeFilter::Nearest,
+                                "Nearest Neighbor (Pixel Art)",
+                            );
                         });
                 });
 
@@ -252,6 +289,54 @@ impl QualityModal {
     }
 }
 
+/// Asks before an action throws away unsaved changes.
+#[derive(Default)]
+pub struct DiscardModal {
+    pending: Option<Action>,
+}
+
+impl DiscardModal {
+    pub fn open(&mut self, action: Action) {
+        self.pending = Some(action);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Returns the pending action once the user agrees to discard.
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<Action> {
+        self.pending.as_ref()?;
+
+        // Escape cancels, Enter discards
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut discard = !cancel && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut is_open = true;
+
+        egui::Window::new("Unsaved Changes")
+            .open(&mut is_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label("The current image has unsaved changes.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    discard |= ui.button("Discard (Enter)").clicked();
+                    cancel |= ui.button("Cancel (Esc)").clicked();
+                });
+            });
+
+        if discard {
+            return self.pending.take();
+        }
+        if cancel || !is_open {
+            self.pending = None;
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 pub struct ImageInfoModal {
     pub is_open: bool,
@@ -308,7 +393,10 @@ impl ImageInfoModal {
                                 } else if bytes < 1024 * 1024 {
                                     format!("{:.1} KB ({bytes} bytes)", bytes as f64 / 1024.0)
                                 } else {
-                                    format!("{:.2} MB ({bytes} bytes)", bytes as f64 / (1024.0 * 1024.0))
+                                    format!(
+                                        "{:.2} MB ({bytes} bytes)",
+                                        bytes as f64 / (1024.0 * 1024.0)
+                                    )
                                 };
                                 ui.label(size_str);
                                 ui.end_row();
@@ -497,14 +585,13 @@ impl LosslessJpegModal {
                             .and_then(|p| p.file_name())
                             .and_then(|n| n.to_str())
                             .unwrap_or("Select path...");
-                        if ui.button(format!("📁 {path_display}")).clicked() {
-                            if let Some(dest) = rfd::FileDialog::new()
+                        if ui.button(format!("📁 {path_display}")).clicked()
+                            && let Some(dest) = rfd::FileDialog::new()
                                 .add_filter("JPEG Images", &["jpg", "jpeg"])
                                 .save_file()
                             {
                                 self.custom_output_path = Some(dest);
                             }
-                        }
                     }
                 });
 

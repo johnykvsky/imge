@@ -72,12 +72,15 @@ pub fn get_default_filter_index(ext: Option<&str>) -> usize {
 
 type PortalFilter = (String, Vec<(u32, String)>);
 
+/// The chosen path and filter label, or None if the user cancelled.
+type PortalSelection = Option<(PathBuf, Option<String>)>;
+
 fn portal_save_file(
     title: &str,
     current_name: &str,
     current_folder: Option<&Path>,
     default_filter_idx: usize,
-) -> Result<Option<(PathBuf, Option<String>)>, Box<dyn std::error::Error>> {
+) -> Result<PortalSelection, Box<dyn std::error::Error>> {
     let conn = zbus::blocking::Connection::session()?;
     let unique_name = conn.unique_name().ok_or("No unique name on bus")?.as_str();
     let clean_unique_name = unique_name.trim_start_matches(':').replace('.', "_");
@@ -127,13 +130,10 @@ fn portal_save_file(
     options.insert("handle_token", zbus::zvariant::Value::from(&token));
     options.insert("modal", zbus::zvariant::Value::from(true));
     options.insert("current_name", zbus::zvariant::Value::from(current_name));
-    options.insert(
-        "filters",
-        zbus::zvariant::Value::try_from(portal_filters)?,
-    );
+    options.insert("filters", zbus::zvariant::Value::from(portal_filters));
     options.insert(
         "current_filter",
-        zbus::zvariant::Value::try_from(default_filter)?,
+        zbus::zvariant::Value::from(default_filter),
     );
 
     if let Some(folder) = current_folder {
@@ -148,20 +148,21 @@ fn portal_save_file(
     if let Some(msg) = signal_iter.next() {
         let (response_code, results): (u32, HashMap<String, OwnedValue>) =
             msg.body().deserialize()?;
-        if response_code == 0 {
-            if let Some(uris_val) = results.get("uris") {
-                let uris: Vec<String> = uris_val.clone().try_into()?;
-                if let Some(first_uri) = uris.first() {
-                    let parsed_url = url::Url::parse(first_uri)?;
-                    let path = parsed_url.to_file_path().map_err(|_| "Invalid file URI")?;
+        if response_code == 0
+            && let Some(uris_val) = results.get("uris")
+        {
+            let uris: Vec<String> = uris_val.clone().try_into()?;
+            if let Some(first_uri) = uris.first() {
+                let parsed_url = url::Url::parse(first_uri)?;
+                let path = parsed_url.to_file_path().map_err(|_| "Invalid file URI")?;
 
-                    let selected_filter: Option<String> = results.get("current_filter").and_then(|cf| {
+                let selected_filter: Option<String> =
+                    results.get("current_filter").and_then(|cf| {
                         let filter_tuple: Result<PortalFilter, _> = cf.clone().try_into();
                         filter_tuple.ok().map(|pf| pf.0)
                     });
 
-                    return Ok(Some((path, selected_filter)));
-                }
+                return Ok(Some((path, selected_filter)));
             }
         }
     }
@@ -200,9 +201,8 @@ pub fn resolve_save_path(
     selected_filter_label: Option<&str>,
     fallback_ext: Option<&str>,
 ) -> PathBuf {
-    let filter = selected_filter_label.and_then(|label| {
-        SAVE_FILTERS.iter().find(|f| f.label == label)
-    });
+    let filter =
+        selected_filter_label.and_then(|label| SAVE_FILTERS.iter().find(|f| f.label == label));
 
     if let Some(filter) = filter {
         let current_ext = path
@@ -238,13 +238,25 @@ pub fn prompt_save_file(
 ) -> Option<PathBuf> {
     let default_filter_idx = get_default_filter_index(current_file_ext);
 
-    match portal_save_file(title, suggested_name, starting_directory, default_filter_idx) {
-        Ok(Some((path, selected_filter))) => {
-            Some(resolve_save_path(path, selected_filter.as_deref(), current_file_ext))
-        }
+    match portal_save_file(
+        title,
+        suggested_name,
+        starting_directory,
+        default_filter_idx,
+    ) {
+        Ok(Some((path, selected_filter))) => Some(resolve_save_path(
+            path,
+            selected_filter.as_deref(),
+            current_file_ext,
+        )),
         Ok(None) => None,
         Err(_) => {
-            let path = fallback_rfd_save_file(title, suggested_name, starting_directory, default_filter_idx)?;
+            let path = fallback_rfd_save_file(
+                title,
+                suggested_name,
+                starting_directory,
+                default_filter_idx,
+            )?;
             Some(resolve_save_path(path, None, current_file_ext))
         }
     }
@@ -260,7 +272,11 @@ mod tests {
         assert!(name.starts_with("new-file-"));
         let suffix = &name["new-file-".len()..];
         // YYYYMMDDHHIISS = 14 digits
-        assert_eq!(suffix.len(), 14, "Timestamp suffix must be 14 digits: {suffix}");
+        assert_eq!(
+            suffix.len(),
+            14,
+            "Timestamp suffix must be 14 digits: {suffix}"
+        );
         assert!(suffix.chars().all(|c| c.is_ascii_digit()));
     }
 
@@ -316,8 +332,11 @@ mod tests {
 
     #[test]
     fn test_portal_filter_owned_value_deserialization() {
-        let pf: PortalFilter = ("JPEG Image (*.jpg, *.jpeg)".to_string(), vec![(0, "*.jpg".to_string())]);
-        let val = zbus::zvariant::Value::try_from(pf.clone()).unwrap();
+        let pf: PortalFilter = (
+            "JPEG Image (*.jpg, *.jpeg)".to_string(),
+            vec![(0, "*.jpg".to_string())],
+        );
+        let val = zbus::zvariant::Value::from(pf.clone());
         let owned = val.try_to_owned().unwrap();
         let deserialized: PortalFilter = owned.try_into().unwrap();
         assert_eq!(deserialized.0, "JPEG Image (*.jpg, *.jpeg)");

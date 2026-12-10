@@ -1,6 +1,12 @@
+pub mod actions;
 pub mod app;
+pub mod atomic_file;
 pub mod dialogs;
 pub mod image_engine;
+pub mod jpeg_meta;
+pub mod paths;
+pub mod prefetch;
 pub mod save_dialog;
+pub mod settings;
 pub mod startup_notify;
 pub mod viewer;

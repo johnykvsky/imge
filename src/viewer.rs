@@ -63,10 +63,12 @@ impl ImageViewer {
         img_w: u32,
         img_h: u32,
     ) {
-        let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let (rect, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
 
         // Background canvas fill
-        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(32, 33, 36));
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_rgb(32, 33, 36));
 
         if texture_id.is_none() || img_w == 0 || img_h == 0 {
             ui.painter().text(
@@ -105,7 +107,8 @@ impl ImageViewer {
         // Middle drag, Right drag, or Ctrl+Left Drag = Pan
         let is_pan_drag = response.dragged_by(egui::PointerButton::Secondary)
             || response.dragged_by(egui::PointerButton::Middle)
-            || (response.dragged_by(egui::PointerButton::Primary) && ui.input(|i| i.modifiers.ctrl));
+            || (response.dragged_by(egui::PointerButton::Primary)
+                && ui.input(|i| i.modifiers.ctrl));
 
         if is_pan_drag {
             self.pan += response.drag_delta();
@@ -115,28 +118,29 @@ impl ImageViewer {
                 self.is_selecting = true;
                 self.select_start = Some(pos);
             }
-        } else if self.is_selecting && response.dragged_by(egui::PointerButton::Primary) {
-            if let (Some(start), Some(curr)) = (self.select_start, response.interact_pointer_pos()) {
-                let screen_sel = Rect::from_two_pos(start, curr);
-                // Convert screen rect to image coordinates
-                let rel_min = screen_sel.min - img_rect.min;
-                let rel_max = screen_sel.max - img_rect.min;
+        } else if self.is_selecting
+            && response.dragged_by(egui::PointerButton::Primary)
+            && let (Some(start), Some(curr)) = (self.select_start, response.interact_pointer_pos())
+        {
+            let screen_sel = Rect::from_two_pos(start, curr);
+            // Convert screen rect to image coordinates
+            let rel_min = screen_sel.min - img_rect.min;
+            let rel_max = screen_sel.max - img_rect.min;
 
-                let x0 = (rel_min.x / self.zoom).clamp(0.0, img_w as f32);
-                let y0 = (rel_min.y / self.zoom).clamp(0.0, img_h as f32);
-                let x1 = (rel_max.x / self.zoom).clamp(0.0, img_w as f32);
-                let y1 = (rel_max.y / self.zoom).clamp(0.0, img_h as f32);
+            let x0 = (rel_min.x / self.zoom).clamp(0.0, img_w as f32);
+            let y0 = (rel_min.y / self.zoom).clamp(0.0, img_h as f32);
+            let x1 = (rel_max.x / self.zoom).clamp(0.0, img_w as f32);
+            let y1 = (rel_max.y / self.zoom).clamp(0.0, img_h as f32);
 
-                let x = x0.min(x1).round() as u32;
-                let y = y0.min(y1).round() as u32;
-                let w = (x0.max(x1) - x0.min(x1)).round() as u32;
-                let h = (y0.max(y1) - y0.min(y1)).round() as u32;
+            let x = x0.min(x1).round() as u32;
+            let y = y0.min(y1).round() as u32;
+            let w = (x0.max(x1) - x0.min(x1)).round() as u32;
+            let h = (y0.max(y1) - y0.min(y1)).round() as u32;
 
-                if w > 2 && h > 2 {
-                    self.selection = Some([x, y, w, h]);
-                } else {
-                    self.selection = None;
-                }
+            if w > 2 && h > 2 {
+                self.selection = Some([x, y, w, h]);
+            } else {
+                self.selection = None;
             }
         }
 
@@ -170,7 +174,11 @@ impl ImageViewer {
             let sel_max = sel_min + Vec2::new(sw as f32 * self.zoom, sh as f32 * self.zoom);
             let sel_rect = Rect::from_min_max(sel_min, sel_max);
 
-            painter.rect_filled(sel_rect, 0.0, Color32::from_rgba_unmultiplied(0, 150, 255, 45));
+            painter.rect_filled(
+                sel_rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(0, 150, 255, 45),
+            );
             painter.rect_stroke(
                 sel_rect,
                 0.0,
