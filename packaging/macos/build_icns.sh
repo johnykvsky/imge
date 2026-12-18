@@ -17,18 +17,16 @@ trap 'rm -rf "$WORK"' EXIT
 ICONSET="$WORK/imge.iconset"
 mkdir -p "$ICONSET"
 
-# place <source-size> <destination-name>; copies the existing icon or scales
-# down/up from the 256px source for sizes that are not in the repo.
+# place <pixel-size> <destination-name>; copies the existing icon, or as a
+# fallback scales the 256px source for sizes that are not in the repo.
+# 512px and 1024px icons are rendered from assets/icons/imge.svg.
 place() {
 	src="$ICON_DIR/${1}x${1}.png"
 	dest="$ICONSET/$2"
 	if [ -f "$src" ]; then
 		cp "$src" "$dest"
 	else
-		size="${2#icon_}"
-		size="${size%%x*}"
-		size="${size%%@*}"
-		sips -z "$size" "$size" "$SRC_256" --out "$dest" >/dev/null
+		sips -z "$1" "$1" "$SRC_256" --out "$dest" >/dev/null
 	fi
 }
 

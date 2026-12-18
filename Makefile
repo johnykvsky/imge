@@ -1,5 +1,5 @@
 # ==============================================================================
-# imge - Fast Native Linux Image Viewer & Manipulation Tool
+# imge - Fast Native Image Viewer & Manipulation Tool for Linux and macOS
 # Inspired by IrfanView
 # ==============================================================================
 
@@ -19,6 +19,7 @@ DEBUG_BIN = $(TARGET_DIR)/debug/imge
 # macOS bundle settings
 MACOS_APP = $(TARGET_DIR)/imge.app
 MACOS_INSTALL_DIR ?= /Applications
+UNAME_S := $(shell uname -s)
 MACOS_VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 # Terminal color formatting
@@ -36,7 +37,7 @@ MIME_LIST  := image/png;image/jpeg;image/webp;image/bmp;image/x-bmp;image/gif;im
 all: build
 
 help:
-	@echo -e "$(CYAN)imge - Fast Native Linux Image Manipulation Application$(RESET)"
+	@echo -e "$(CYAN)imge - Fast Native Image Manipulation Application (Linux & macOS)$(RESET)"
 	@echo ""
 	@echo "Available targets:"
 	@echo -e "  $(GREEN)make build$(RESET)           Build optimized release binary ($(RELEASE_BIN))"
@@ -100,10 +101,16 @@ install: release
 	@install -m 755 $(RELEASE_BIN) $(BIN_DIR)/imge
 	@echo -e "$(GREEN)Installed imge binary to $(BIN_DIR)/imge$(RESET)"
 
+ifeq ($(UNAME_S),Darwin)
+# Linux desktop integration (XDG) does nothing useful on macOS
+install-desktop associate-mime:
+	@echo "error: $@ is for Linux desktops; on macOS use 'make install-macos'" >&2
+	@exit 1
+else
 # Setup desktop shortcut, application icon, and file associations
 install-desktop: install
 	@mkdir -p $(APP_DIR)
-	@for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256; do \
+	@for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do \
 		if [ -f assets/icons/$$size.png ]; then \
 			mkdir -p $(PREFIX)/share/icons/hicolor/$$size/apps; \
 			install -m 644 assets/icons/$$size.png $(PREFIX)/share/icons/hicolor/$$size/apps/imge.png; \
@@ -137,12 +144,13 @@ associate-mime:
 	done
 	@echo -e "$(GREEN)imge is now associated as default viewer for:$(RESET)"
 	@echo -e "  $(YELLOW)PNG, JPEG, WebP, BMP, GIF, TIFF, and ICO$(RESET)"
+endif
 
 # Uninstall all files
 uninstall:
 	@rm -f $(BIN_DIR)/imge
 	@rm -f $(APP_DIR)/imge.desktop
-	@for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256; do \
+	@for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do \
 		rm -f $(PREFIX)/share/icons/hicolor/$$size/apps/imge.png; \
 	done
 	@gtk-update-icon-cache -f -t $(PREFIX)/share/icons/hicolor 2>/dev/null || true
@@ -153,12 +161,14 @@ uninstall:
 # macOS
 # ==============================================================================
 
+ifneq ($(UNAME_S),Darwin)
+# Fail before compiling anything when not on macOS
+bundle-macos install-macos:
+	@echo "error: $@ requires macOS" >&2
+	@exit 1
+else
 # Build target/imge.app bundle (macOS only)
 bundle-macos: release
-	@if [ "$$(uname -s)" != "Darwin" ]; then \
-		echo "error: bundle-macos requires macOS" >&2; \
-		exit 1; \
-	fi
 	@rm -rf "$(MACOS_APP)"
 	@mkdir -p "$(MACOS_APP)/Contents/MacOS" "$(MACOS_APP)/Contents/Resources"
 	@install -m 755 $(RELEASE_BIN) "$(MACOS_APP)/Contents/MacOS/imge"
@@ -177,6 +187,7 @@ install-macos: bundle-macos
 	@rm -rf "$(MACOS_INSTALL_DIR)/imge.app"
 	@cp -R "$(MACOS_APP)" "$(MACOS_INSTALL_DIR)/imge.app"
 	@echo -e "$(GREEN)Installed $(MACOS_INSTALL_DIR)/imge.app$(RESET)"
+endif
 
 uninstall-macos:
 	@rm -rf "$(MACOS_INSTALL_DIR)/imge.app"
