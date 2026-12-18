@@ -74,6 +74,16 @@ pub fn decode_file(path: &Path) -> Result<LoadedImage, String> {
     let stamp = file_stamp(path);
     let data = std::fs::read(path).map_err(|e| fail(&e))?;
 
+    // Decide by content, not name: a misnamed JPEG still opens normally.
+    if crate::heic::is_heic_data(&data) {
+        let image = crate::heic::decode(&data, path).map_err(|e| fail(&e))?;
+        return Ok(LoadedImage {
+            image,
+            stamp,
+            jpeg_metadata: Vec::new(),
+        });
+    }
+
     let mut reader = ImageReader::new(Cursor::new(&data))
         .with_guessed_format()
         .map_err(|e| fail(&e))?;
@@ -389,6 +399,13 @@ impl ImageEngine {
             .as_ref()
             .ok_or_else(|| "No image to save".to_string())?;
 
+        if crate::heic::is_heic_extension(path) {
+            return Err(
+                "Saving HEIC/HEIF is not supported; choose PNG, JPEG, WebP, GIF, BMP or TIFF."
+                    .to_string(),
+            );
+        }
+
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -437,6 +454,12 @@ impl ImageEngine {
             return lower == "jpg" || lower == "jpeg";
         }
         false
+    }
+
+    pub fn is_heic_file(&self) -> bool {
+        self.file_path
+            .as_deref()
+            .is_some_and(crate::heic::is_heic_extension)
     }
 
     pub fn apply_lossless_jpeg_transform(

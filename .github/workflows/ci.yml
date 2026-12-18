@@ -25,6 +25,24 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    steps:
+      - name: Install dependencies
+        run: brew install jpeg-turbo pkgconf
+      - uses: actions/checkout@v4
+      - name: Install Rust components
+        run: rustup component add rustfmt clippy
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Build app bundle
+        run: make bundle-macos
+
   msrv:
     name: Minimum Rust version
     runs-on: ubuntu-latest

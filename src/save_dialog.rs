@@ -1,5 +1,7 @@
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use zbus::zvariant::OwnedValue;
 
 pub struct ImageSaveFilter {
@@ -70,11 +72,14 @@ pub fn get_default_filter_index(ext: Option<&str>) -> usize {
     0 // Default to PNG
 }
 
+#[cfg(target_os = "linux")]
 type PortalFilter = (String, Vec<(u32, String)>);
 
 /// The chosen path and filter label, or None if the user cancelled.
+#[cfg(target_os = "linux")]
 type PortalSelection = Option<(PathBuf, Option<String>)>;
 
+#[cfg(target_os = "linux")]
 fn portal_save_file(
     title: &str,
     current_name: &str,
@@ -230,6 +235,7 @@ pub fn resolve_save_path(
     path
 }
 
+#[cfg(target_os = "linux")]
 pub fn prompt_save_file(
     title: &str,
     suggested_name: &str,
@@ -260,6 +266,25 @@ pub fn prompt_save_file(
             Some(resolve_save_path(path, None, current_file_ext))
         }
     }
+}
+
+/// macOS and other platforms without an XDG desktop portal use the native
+/// file dialog directly.
+#[cfg(not(target_os = "linux"))]
+pub fn prompt_save_file(
+    title: &str,
+    suggested_name: &str,
+    starting_directory: Option<&Path>,
+    current_file_ext: Option<&str>,
+) -> Option<PathBuf> {
+    let default_filter_idx = get_default_filter_index(current_file_ext);
+    let path = fallback_rfd_save_file(
+        title,
+        suggested_name,
+        starting_directory,
+        default_filter_idx,
+    )?;
+    Some(resolve_save_path(path, None, current_file_ext))
 }
 
 #[cfg(test)]
@@ -330,6 +355,7 @@ mod tests {
         assert_eq!(resolved2, PathBuf::from("/path/to/my_file.png"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_portal_filter_owned_value_deserialization() {
         let pf: PortalFilter = (

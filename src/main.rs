@@ -1,6 +1,7 @@
 use eframe::egui;
 use imge::app::ImgeApp;
 use imge::paths::parse_image_path;
+#[cfg(target_os = "linux")]
 use raw_window_handle::HasWindowHandle;
 use std::time::Instant;
 
@@ -20,6 +21,7 @@ fn main() {
     let t_start = Instant::now();
 
     // Consume Freedesktop / XDG startup tokens immediately at launch
+    #[cfg(target_os = "linux")]
     let startup_id = imge::startup_notify::take_startup_id();
 
     let args: Vec<String> = std::env::args().collect();
@@ -49,6 +51,9 @@ fn main() {
         .map(|arg| parse_image_path(arg));
 
     let do_profile = std::env::var("IMGE_PROFILE").is_ok();
+
+    #[cfg(target_os = "macos")]
+    imge::macos_open::install();
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1024.0, 720.0])
@@ -86,8 +91,16 @@ fn main() {
                 );
             }
             // Signal startup notification completion and focus window
-            let raw_handle = cc.window_handle().ok().map(|h| h.as_raw());
-            imge::startup_notify::complete_startup(raw_handle, startup_id.as_deref());
+            #[cfg(target_os = "linux")]
+            {
+                let raw_handle = cc.window_handle().ok().map(|h| h.as_raw());
+                imge::startup_notify::complete_startup(raw_handle, startup_id.as_deref());
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = &cc;
+
+            #[cfg(target_os = "macos")]
+            imge::macos_open::set_context(cc.egui_ctx.clone());
 
             let app = ImgeApp::new(initial_path);
             if do_profile {

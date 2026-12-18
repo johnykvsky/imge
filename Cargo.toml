@@ -11,19 +11,25 @@ keywords = ["image-viewer", "image-editor", "irfanview", "gui", "egui"]
 categories = ["graphics", "gui"]
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff", "ico", "gif"] }
 arboard = "3.4"
 rfd = "0.15"
 kamadak-exif = "0.6.1"
 turbojpeg = { version = "1.5.1", default-features = false, features = ["pkg-config"] }
+libc = "0.2"
+fast_image_resize = { version = "6", features = ["image"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 raw-window-handle = "0.6"
 x11rb = { version = "0.13", default-features = false, features = ["dl-libxcb", "allow-unsafe-code"] }
-libc = "0.2"
 zbus = "5.19"
 url = "2.5"
-serde = { version = "1.0", features = ["derive"] }
-fast_image_resize = { version = "6", features = ["image"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSString", "NSURL"] }
 
 [profile.release]
 opt-level = 3
@@ -39,6 +45,3 @@ path = "src/main.rs"
 [[bin]]
 name = "bench_suite"
 path = "bench/bench_suite.rs"
-
-
-

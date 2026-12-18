@@ -29,6 +29,11 @@ impl Prefetcher {
         if self.entries.contains_key(path) {
             return;
         }
+        // HEIC has no cheap header read on Linux (it shells out to
+        // heif-convert), so it is never preloaded; it decodes on open.
+        if crate::heic::is_heic_extension(path) {
+            return;
+        }
         let owned = path.to_path_buf();
         let handle = std::thread::spawn(move || {
             let (w, h) = image::image_dimensions(&owned).ok()?;

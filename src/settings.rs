@@ -1,4 +1,5 @@
-//! User preferences, stored as `key=value` lines in `~/.config/imge/config`.
+//! User preferences, stored as `key=value` lines in
+//! `~/.config/imge/config` (Linux) or `~/Library/Application Support/imge/config` (macOS).
 
 use std::io;
 use std::path::PathBuf;
@@ -11,6 +12,19 @@ pub struct Settings {
     pub preload: bool,
 }
 
+#[cfg(target_os = "macos")]
+fn config_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("imge")
+            .join("config"),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
 fn config_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)

@@ -3,7 +3,7 @@ use image::{DynamicImage, RgbaImage};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::actions::{self, Action};
+use crate::actions::{self, Action, FULLSCREEN_LABEL, MOD_KEY_LABEL};
 use crate::dialogs::{DiscardModal, ImageInfoModal, LosslessJpegModal, QualityModal, ResizeModal};
 use crate::image_engine::{ImageEngine, JpegLosslessOp, LosslessJpegConfig, decode_file};
 use crate::paths::parse_image_path;
@@ -12,7 +12,7 @@ use crate::settings::Settings;
 use crate::viewer::ImageViewer;
 
 const SUPPORTED_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif", "ico",
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif", "ico", "heic", "heif",
 ];
 
 fn is_fullscreen(ctx: &egui::Context) -> bool {
@@ -291,11 +291,17 @@ impl ImgeApp {
         }
 
         let suggested_name = match self.engine.file_path {
-            Some(ref path) => path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(crate::save_dialog::generate_new_filename),
+            Some(ref path) => {
+                let path = if crate::heic::is_heic_extension(path) {
+                    path.with_extension("png")
+                } else {
+                    path.clone()
+                };
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(crate::save_dialog::generate_new_filename)
+            }
             None => crate::save_dialog::generate_new_filename(),
         };
 
@@ -323,6 +329,7 @@ impl ImgeApp {
                 .engine
                 .file_path
                 .as_ref()
+                .filter(|p| !crate::heic::is_heic_extension(p))
                 .and_then(|p| p.extension())
                 .and_then(|e| e.to_str())
                 .unwrap_or("png");
@@ -350,6 +357,9 @@ impl ImgeApp {
         if !self.engine.is_modified && path.exists() {
             // Re-encoding an unchanged JPEG would only lose quality.
             self.status_message = "No changes to save".to_string();
+        } else if self.engine.is_heic_file() {
+            // HEIC is read-only; save as one of the writable formats instead.
+            self.save_as();
         } else if self.engine.is_jpeg_file() {
             // Overwriting a JPEG recompresses it, so let the user pick the quality.
             self.quality_modal.open(path);
@@ -596,9 +606,9 @@ impl ImgeApp {
         let has_selection = self.viewer.selection.is_some();
         let has_files = !self.dir_files.is_empty();
         let copy_label = if has_selection {
-            "Copy Selection (Ctrl+C)"
+            format!("Copy Selection ({MOD_KEY_LABEL}+C)")
         } else {
-            "Copy (Ctrl+C)"
+            format!("Copy ({MOD_KEY_LABEL}+C)")
         };
 
         // A menu entry that queues its action and closes the menu.
@@ -611,25 +621,65 @@ impl ImgeApp {
 
         egui::menu::bar(ui, |ui| {
             ui.menu_button("File", |ui| {
-                item(ui, true, "Open... (Ctrl+O)", Action::Open);
-                item(ui, true, "Paste (Ctrl+V)", Action::Paste);
-                item(ui, has_image, copy_label, Action::Copy);
+                item(
+                    ui,
+                    true,
+                    &format!("Open... ({MOD_KEY_LABEL}+O)"),
+                    Action::Open,
+                );
+                item(
+                    ui,
+                    true,
+                    &format!("Paste ({MOD_KEY_LABEL}+V)"),
+                    Action::Paste,
+                );
+                item(ui, has_image, &copy_label, Action::Copy);
                 ui.separator();
-                item(ui, has_image, "Save (Ctrl+S)", Action::Save);
-                item(ui, has_image, "Save As... (Ctrl+Shift+S)", Action::SaveAs);
+                item(
+                    ui,
+                    has_image,
+                    &format!("Save ({MOD_KEY_LABEL}+S)"),
+                    Action::Save,
+                );
+                item(
+                    ui,
+                    has_image,
+                    &format!("Save As... ({MOD_KEY_LABEL}+Shift+S)"),
+                    Action::SaveAs,
+                );
                 ui.separator();
                 item(ui, has_files, "Previous Image (Left)", Action::Prev);
                 item(ui, has_files, "Next Image (Right)", Action::Next);
                 ui.separator();
-                item(ui, true, "Exit (Esc / Ctrl+Q)", Action::Quit);
+                item(
+                    ui,
+                    true,
+                    &format!("Exit (Esc / {MOD_KEY_LABEL}+Q)"),
+                    Action::Quit,
+                );
             });
 
             ui.menu_button("Edit", |ui| {
-                item(ui, self.engine.can_undo(), "Undo (Ctrl+Z)", Action::Undo);
-                item(ui, self.engine.can_redo(), "Redo (Ctrl+Y)", Action::Redo);
+                item(
+                    ui,
+                    self.engine.can_undo(),
+                    &format!("Undo ({MOD_KEY_LABEL}+Z)"),
+                    Action::Undo,
+                );
+                item(
+                    ui,
+                    self.engine.can_redo(),
+                    &format!("Redo ({MOD_KEY_LABEL}+Y)"),
+                    Action::Redo,
+                );
                 ui.separator();
-                item(ui, has_image, copy_label, Action::Copy);
-                item(ui, true, "Paste (Ctrl+V)", Action::Paste);
+                item(ui, has_image, &copy_label, Action::Copy);
+                item(
+                    ui,
+                    true,
+                    &format!("Paste ({MOD_KEY_LABEL}+V)"),
+                    Action::Paste,
+                );
                 ui.separator();
                 item(ui, has_selection, "Crop to Selection (Enter)", Action::Crop);
                 item(
@@ -643,7 +693,12 @@ impl ImgeApp {
             ui.menu_button("Image", |ui| {
                 item(ui, has_image, "Image Information... (I)", Action::Info);
                 ui.separator();
-                item(ui, has_image, "Resize... (Ctrl+R)", Action::Resize);
+                item(
+                    ui,
+                    has_image,
+                    &format!("Resize... ({MOD_KEY_LABEL}+R)"),
+                    Action::Resize,
+                );
                 ui.separator();
                 item(ui, has_image, "Rotate 90° CW (R)", Action::RotateCw);
                 item(ui, has_image, "Rotate 90° CCW (L)", Action::RotateCcw);
@@ -699,7 +754,12 @@ impl ImgeApp {
                 item(ui, true, "Zoom Out (-)", Action::ZoomOut);
                 item(ui, true, "100% Actual Size (1)", Action::Zoom100);
                 item(ui, true, "Fit to Window (F)", Action::ZoomFit);
-                item(ui, true, "Fullscreen (F11)", Action::ToggleFullscreen);
+                item(
+                    ui,
+                    true,
+                    &format!("Fullscreen ({FULLSCREEN_LABEL})"),
+                    Action::ToggleFullscreen,
+                );
                 ui.separator();
                 let preload_label = if self.settings.preload {
                     "Preload Adjacent Images: On"
@@ -774,6 +834,11 @@ impl ImgeApp {
 
 impl eframe::App for ImgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        for path in crate::macos_open::take_pending() {
+            self.perform(Action::Load(path), ctx);
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.engine.is_modified {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

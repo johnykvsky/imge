@@ -74,7 +74,10 @@ impl ImageViewer {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "No image loaded\nDrop an image file here or press Ctrl+V to paste",
+                format!(
+                    "No image loaded\nDrop an image file here or press {}+V to paste",
+                    crate::actions::MOD_KEY_LABEL
+                ),
                 egui::FontId::proportional(16.0),
                 Color32::from_rgb(140, 145, 155),
             );
@@ -104,11 +107,11 @@ impl ImageViewer {
         let img_center = rect.center() + self.pan;
         let img_rect = Rect::from_center_size(img_center, display_size);
 
-        // Middle drag, Right drag, or Ctrl+Left Drag = Pan
+        // Middle drag, Right drag, or Cmd/Ctrl+Left Drag = Pan
         let is_pan_drag = response.dragged_by(egui::PointerButton::Secondary)
             || response.dragged_by(egui::PointerButton::Middle)
             || (response.dragged_by(egui::PointerButton::Primary)
-                && ui.input(|i| i.modifiers.ctrl));
+                && ui.input(|i| crate::actions::is_command(&i.modifiers)));
 
         if is_pan_drag {
             self.pan += response.drag_delta();

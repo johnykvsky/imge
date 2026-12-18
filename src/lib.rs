@@ -2,11 +2,15 @@ pub mod actions;
 pub mod app;
 pub mod atomic_file;
 pub mod dialogs;
+pub mod heic;
 pub mod image_engine;
 pub mod jpeg_meta;
+#[cfg(target_os = "macos")]
+pub mod macos_open;
 pub mod paths;
 pub mod prefetch;
 pub mod save_dialog;
 pub mod settings;
+#[cfg(target_os = "linux")]
 pub mod startup_notify;
 pub mod viewer;

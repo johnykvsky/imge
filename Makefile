@@ -5,6 +5,9 @@
 
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
+# `echo -e` is not portable to /bin/sh (macOS prints a literal "-e"), so use bash.
+SHELL := /bin/bash
+
 CARGO ?= cargo
 PREFIX ?= $(HOME)/.local
 BIN_DIR ?= $(PREFIX)/bin
@@ -13,6 +16,10 @@ ICON_DIR ?= $(PREFIX)/share/icons/hicolor/128x128/apps
 TARGET_DIR = target
 RELEASE_BIN = $(TARGET_DIR)/release/imge
 DEBUG_BIN = $(TARGET_DIR)/debug/imge
+# macOS bundle settings
+MACOS_APP = $(TARGET_DIR)/imge.app
+MACOS_INSTALL_DIR ?= /Applications
+MACOS_VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 # Terminal color formatting
 CYAN  := \033[0;36m
@@ -24,7 +31,7 @@ RESET := \033[0m
 MIME_TYPES := image/png image/jpeg image/webp image/bmp image/x-bmp image/gif image/tiff image/x-icon image/vnd.microsoft.icon
 MIME_LIST  := image/png;image/jpeg;image/webp;image/bmp;image/x-bmp;image/gif;image/tiff;image/x-icon;image/vnd.microsoft.icon;
 
-.PHONY: all help build release dev run check test bench clean distclean install install-desktop associate-mime uninstall
+.PHONY: all help build release dev run check test bench clean distclean install install-desktop associate-mime uninstall bundle-macos install-macos uninstall-macos
 
 all: build
 
@@ -42,6 +49,9 @@ help:
 	@echo -e "  $(GREEN)make install-desktop$(RESET) Install desktop launcher, icon, and register file associations"
 	@echo -e "  $(GREEN)make associate-mime$(RESET)  Set imge as default viewer for all supported image types"
 	@echo -e "  $(GREEN)make uninstall$(RESET)       Remove binary, desktop entry, and icon"
+	@echo -e "  $(GREEN)make bundle-macos$(RESET)   Build macOS app bundle ($(MACOS_APP))"
+	@echo -e "  $(GREEN)make install-macos$(RESET)  Build and install imge.app to $(MACOS_INSTALL_DIR)"
+	@echo -e "  $(GREEN)make uninstall-macos$(RESET) Remove $(MACOS_INSTALL_DIR)/imge.app"
 	@echo -e "  $(GREEN)make clean$(RESET)           Clean cargo build artifacts"
 	@echo -e "  $(GREEN)make distclean$(RESET)       Deep clean including target directory and temporary caches"
 
@@ -138,3 +148,36 @@ uninstall:
 	@gtk-update-icon-cache -f -t $(PREFIX)/share/icons/hicolor 2>/dev/null || true
 	@update-desktop-database $(APP_DIR) 2>/dev/null || true
 	@echo -e "$(GREEN)Removed imge binary, desktop entry, and icons.$(RESET)"
+
+# ==============================================================================
+# macOS
+# ==============================================================================
+
+# Build target/imge.app bundle (macOS only)
+bundle-macos: release
+	@if [ "$$(uname -s)" != "Darwin" ]; then \
+		echo "error: bundle-macos requires macOS" >&2; \
+		exit 1; \
+	fi
+	@rm -rf "$(MACOS_APP)"
+	@mkdir -p "$(MACOS_APP)/Contents/MacOS" "$(MACOS_APP)/Contents/Resources"
+	@install -m 755 $(RELEASE_BIN) "$(MACOS_APP)/Contents/MacOS/imge"
+	@sed 's/@VERSION@/$(MACOS_VERSION)/g' packaging/macos/Info.plist.in > "$(MACOS_APP)/Contents/Info.plist"
+	@printf 'APPL????' > "$(MACOS_APP)/Contents/PkgInfo"
+	@sh packaging/macos/build_icns.sh assets/icons "$(MACOS_APP)/Contents/Resources/imge.icns"
+	@codesign --force --sign - "$(MACOS_APP)" >/dev/null 2>&1 || true
+	@echo -e "$(GREEN)Built macOS app bundle: $(MACOS_APP)$(RESET)"
+
+# Install imge.app to /Applications (override MACOS_INSTALL_DIR=~/Applications if needed)
+install-macos: bundle-macos
+	@mkdir -p "$(MACOS_INSTALL_DIR)" 2>/dev/null && [ -w "$(MACOS_INSTALL_DIR)" ] || { \
+		echo "error: $(MACOS_INSTALL_DIR) is not writable; run with sudo or set MACOS_INSTALL_DIR=~/Applications" >&2; \
+		exit 1; \
+	}
+	@rm -rf "$(MACOS_INSTALL_DIR)/imge.app"
+	@cp -R "$(MACOS_APP)" "$(MACOS_INSTALL_DIR)/imge.app"
+	@echo -e "$(GREEN)Installed $(MACOS_INSTALL_DIR)/imge.app$(RESET)"
+
+uninstall-macos:
+	@rm -rf "$(MACOS_INSTALL_DIR)/imge.app"
+	@echo -e "$(GREEN)Removed $(MACOS_INSTALL_DIR)/imge.app$(RESET)"

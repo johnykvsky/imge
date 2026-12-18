@@ -1,6 +1,6 @@
 # imge `v0.0.3`
 
-A fast, lightweight, and easy-to-use native image viewer and manipulation application for Linux (Manjaro, Arch, Ubuntu, Fedora, etc.), built in **Rust** and inspired by IrfanView.
+A fast, lightweight, and easy-to-use native image viewer and manipulation application for Linux (Manjaro, Arch, Ubuntu, Fedora, etc.) and macOS, built in **Rust** and inspired by IrfanView.
 
 Designed for quick edits without unnecessary complexity: open, paste from clipboard, crop, resize, rotate, flip, and export to any popular image format. No layers, no heavy drawing tools, minimal memory footprint.
 
@@ -31,18 +31,21 @@ Designed for quick edits without unnecessary complexity: open, paste from clipbo
 - ⚡ **Lossless JPEG Transforms (`Shift+J`)**:
   - Rotate (90° CW, 180°, 90° CCW) and flip JPEG images directly in the DCT frequency domain without recompressing or losing quality.
   - Automatic EXIF orientation reset, optional `.bak` backup, and overwrite or save-as support.
+- 📷 **HEIC / HEIF Photos**: Opens HEIC and HEIF images natively on macOS (via ImageIO) and on Linux when `heif-convert` from libheif is installed. Saving exports them to PNG, JPEG, WebP, GIF, BMP, or TIFF.
 - 💾 **Multi-Format Export**:
   - Save as PNG, JPEG, WebP, GIF, BMP, TIFF.
   - Interactive quality slider for lossy JPEG compression.
 - ⏪ **Undo / Redo (`Ctrl+Z` / `Ctrl+Y`)**: Up to 3 steps of history.
 - 🛡️ **Safe Saving**: Files are replaced atomically, JPEG metadata (EXIF, ICC) is kept, and you are asked before unsaved changes are discarded.
 - ℹ️ **Image Information & EXIF (`I`)**: View image properties (dimensions, aspect ratio, color depth, memory footprint) and detailed camera EXIF tags.
-- 📁 **Folder Navigation**: Browse previous/next images in the same folder using arrow keys or `Space`/`Backspace`. For instant switching, turn on **View → Preload Adjacent Images** (off by default to save memory; stored as `preload=true` in `~/.config/imge/config`).
+- 📁 **Folder Navigation**: Browse previous/next images in the same folder using arrow keys or `Space`/`Backspace`. For instant switching, turn on **View → Preload Adjacent Images** (off by default to save memory; stored as `preload=true` in `~/.config/imge/config` on Linux or `~/Library/Application Support/imge/config` on macOS). HEIC/HEIF files are not preloaded and are decoded when you open them.
 - 🖱️ **Drag and Drop**: Drag any image file from Dolphin, Nautilus, or your desktop directly into the window.
 
 ---
 
 ## Keyboard Shortcuts
+
+On macOS, use **Cmd** wherever the table below lists `Ctrl`.
 
 | Shortcut | Action |
 | :--- | :--- |
@@ -65,7 +68,7 @@ Designed for quick edits without unnecessary complexity: open, paste from clipbo
 | `Ctrl + Shift + Z` / `Ctrl + Y` | Redo |
 | `1` / `Ctrl + 0` | 100% Actual Size |
 | `F` | Fit image to window |
-| `F11` | Toggle fullscreen |
+| `F11` (macOS also `Cmd+Ctrl+F`) | Toggle fullscreen |
 | `Left-Click Drag` | Draw rubber-band crop selection |
 | `Right-Click Drag` | **Pan / move image** in window |
 | `Right-Click` | Clear crop selection |
@@ -98,10 +101,12 @@ Private memory is what imge alone uses. PSS adds its proportional share of libra
   # Available via rustup:
   rustup default stable
   ```
+- **Optional** for HEIC/HEIF on Linux: install `heif-convert` (from libheif, e.g. `libheif-examples` on Debian/Ubuntu; `libheif` on Arch). macOS decodes HEIC natively and needs nothing extra.
 - **System Dependencies** (libjpeg-turbo **3.0 or newer** is required):
   - Arch / Manjaro: `sudo pacman -S libjpeg-turbo pkgconf` (usually pre-installed)
   - Ubuntu / Debian: `sudo apt install libturbojpeg0-dev pkg-config`, only if your release ships version 3. Ubuntu 24.04 and older ship 2.1, so install 3.x from the [libjpeg-turbo releases](https://github.com/libjpeg-turbo/libjpeg-turbo/releases).
   - Fedora: `sudo dnf install turbojpeg-devel pkgconf-pkg-config`
+  - macOS: `brew install jpeg-turbo pkgconf`
 
 ### Quick Commands (Makefile)
 A [`Makefile`](Makefile) is provided for building, desktop integration, and system installation:
@@ -113,9 +118,24 @@ make install           # Install binary to ~/.local/bin/imge
 make install-desktop   # Install binary, desktop shortcut, icon & associate files
 make associate-mime    # Set imge as default viewer for all supported image formats
 make uninstall         # Remove binary, desktop shortcut, and icon
+make bundle-macos      # Build macOS app bundle (target/imge.app)
+make install-macos     # Build and install imge.app to /Applications
+make uninstall-macos   # Remove /Applications/imge.app
 make clean             # Clean cargo build artifacts
 make distclean         # Deep clean target/ and local temporary caches
 make help              # Show all available targets
+```
+
+### macOS App Bundle
+On macOS you can build a regular `.app` bundle (with icon, version metadata and image file associations):
+```bash
+make bundle-macos          # produces target/imge.app
+make install-macos         # copies it to /Applications
+```
+The bundle is ad-hoc signed, so it runs locally without extra steps. If `/Applications` is not writable, use `sudo make install-macos` or `make install-macos MACOS_INSTALL_DIR=~/Applications`. Open images from the app's File → Open dialog, by dragging them onto the window, or from the terminal:
+```bash
+open -a imge.app /path/to/image.png
+./target/release/imge /path/to/image.png
 ```
 
 ### Manual Cargo Commands
