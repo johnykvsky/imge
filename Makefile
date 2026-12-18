@@ -12,7 +12,6 @@ CARGO ?= cargo
 PREFIX ?= $(HOME)/.local
 BIN_DIR ?= $(PREFIX)/bin
 APP_DIR ?= $(PREFIX)/share/applications
-ICON_DIR ?= $(PREFIX)/share/icons/hicolor/128x128/apps
 TARGET_DIR = target
 RELEASE_BIN = $(TARGET_DIR)/release/imge
 DEBUG_BIN = $(TARGET_DIR)/debug/imge
@@ -29,8 +28,8 @@ YELLOW := \033[0;33m
 RESET := \033[0m
 
 # Supported MIME types for file associations
-MIME_TYPES := image/png image/jpeg image/webp image/bmp image/x-bmp image/gif image/tiff image/x-icon image/vnd.microsoft.icon
-MIME_LIST  := image/png;image/jpeg;image/webp;image/bmp;image/x-bmp;image/gif;image/tiff;image/x-icon;image/vnd.microsoft.icon;
+MIME_TYPES := image/png image/jpeg image/webp image/bmp image/x-bmp image/gif image/tiff image/x-icon image/vnd.microsoft.icon image/heic image/heif
+MIME_LIST  := image/png;image/jpeg;image/webp;image/bmp;image/x-bmp;image/gif;image/tiff;image/x-icon;image/vnd.microsoft.icon;image/heic;image/heif;
 
 .PHONY: all help build release dev run check test bench clean distclean install install-desktop associate-mime uninstall bundle-macos install-macos uninstall-macos
 
@@ -82,7 +81,6 @@ test:
 
 # Automated benchmarks
 bench: release
-	@$(CARGO) build --release --bin bench_suite
 	@python3 bench/run_benchmarks.py
 
 # Clean cargo cache
@@ -91,7 +89,6 @@ clean:
 
 # Deep clean
 distclean: clean
-	rm -rf $(TARGET_DIR)
 	rm -f *.rs.bk *~
 	rm -rf .cache
 
@@ -116,6 +113,8 @@ install-desktop: install
 			install -m 644 assets/icons/$$size.png $(PREFIX)/share/icons/hicolor/$$size/apps/imge.png; \
 		fi \
 	done
+	@mkdir -p $(PREFIX)/share/icons/hicolor/scalable/apps
+	@install -m 644 assets/icons/imge.svg $(PREFIX)/share/icons/hicolor/scalable/apps/imge.svg
 	@gtk-update-icon-cache -f -t $(PREFIX)/share/icons/hicolor 2>/dev/null || true
 	@echo -e "$(GREEN)Installed application icons to $(PREFIX)/share/icons/hicolor/...$(RESET)"
 	@printf "[Desktop Entry]\n\
@@ -143,7 +142,7 @@ associate-mime:
 		gio mime $$mime imge.desktop 2>/dev/null || true; \
 	done
 	@echo -e "$(GREEN)imge is now associated as default viewer for:$(RESET)"
-	@echo -e "  $(YELLOW)PNG, JPEG, WebP, BMP, GIF, TIFF, and ICO$(RESET)"
+	@echo -e "  $(YELLOW)PNG, JPEG, WebP, BMP, GIF, TIFF, ICO, and HEIC/HEIF$(RESET)"
 endif
 
 # Uninstall all files
@@ -153,6 +152,7 @@ uninstall:
 	@for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do \
 		rm -f $(PREFIX)/share/icons/hicolor/$$size/apps/imge.png; \
 	done
+	@rm -f $(PREFIX)/share/icons/hicolor/scalable/apps/imge.svg
 	@gtk-update-icon-cache -f -t $(PREFIX)/share/icons/hicolor 2>/dev/null || true
 	@update-desktop-database $(APP_DIR) 2>/dev/null || true
 	@echo -e "$(GREEN)Removed imge binary, desktop entry, and icons.$(RESET)"
