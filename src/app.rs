@@ -615,11 +615,11 @@ impl ImgeApp {
         let mut item = |ui: &mut egui::Ui, enabled: bool, label: &str, action: Action| {
             if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
                 actions.push(action);
-                ui.close_menu();
+                ui.close();
             }
         };
 
-        egui::menu::bar(ui, |ui| {
+        egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 item(
                     ui,

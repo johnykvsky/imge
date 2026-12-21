@@ -2,7 +2,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
+#[cfg(target_os = "linux")]
+use zbus::export::ordered_stream::OrderedStreamExt as _;
 
 pub struct ImageSaveFilter {
     pub label: &'static str,
@@ -86,7 +88,23 @@ fn portal_save_file(
     current_folder: Option<&Path>,
     default_filter_idx: usize,
 ) -> Result<PortalSelection, Box<dyn std::error::Error>> {
-    let conn = zbus::blocking::Connection::session()?;
+    // zbus 6 has no blocking API: run the async calls to completion on this thread.
+    zbus::block_on(portal_save_file_async(
+        title,
+        current_name,
+        current_folder,
+        default_filter_idx,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+async fn portal_save_file_async(
+    title: &str,
+    current_name: &str,
+    current_folder: Option<&Path>,
+    default_filter_idx: usize,
+) -> Result<PortalSelection, Box<dyn std::error::Error>> {
+    let conn = zbus::Connection::session().await?;
     let unique_name = conn.unique_name().ok_or("No unique name on bus")?.as_str();
     let clean_unique_name = unique_name.trim_start_matches(':').replace('.', "_");
 
@@ -101,20 +119,22 @@ fn portal_save_file(
         clean_unique_name, token
     );
 
-    let request_proxy = zbus::blocking::Proxy::new(
+    let request_proxy = zbus::Proxy::new(
         &conn,
         "org.freedesktop.portal.Desktop",
         request_path.as_str(),
         "org.freedesktop.portal.Request",
-    )?;
-    let mut signal_iter = request_proxy.receive_signal("Response")?;
+    )
+    .await?;
+    let mut responses = request_proxy.receive_signal("Response").await?;
 
-    let file_chooser_proxy = zbus::blocking::Proxy::new(
+    let file_chooser_proxy = zbus::Proxy::new(
         &conn,
         "org.freedesktop.portal.Desktop",
         "/org/freedesktop/portal/desktop",
         "org.freedesktop.portal.FileChooser",
-    )?;
+    )
+    .await?;
 
     let mut portal_filters: Vec<PortalFilter> = Vec::new();
     for f in SAVE_FILTERS {
@@ -131,27 +151,25 @@ fn portal_save_file(
         .cloned()
         .unwrap_or_else(|| portal_filters[0].clone());
 
-    let mut options: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
-    options.insert("handle_token", zbus::zvariant::Value::from(&token));
-    options.insert("modal", zbus::zvariant::Value::from(true));
-    options.insert("current_name", zbus::zvariant::Value::from(current_name));
-    options.insert("filters", zbus::zvariant::Value::from(portal_filters));
-    options.insert(
-        "current_filter",
-        zbus::zvariant::Value::from(default_filter),
-    );
+    let mut options: HashMap<&str, zbus::Variant> = HashMap::new();
+    options.insert("handle_token", zbus::Variant::from(&token));
+    options.insert("modal", zbus::Variant::from(true));
+    options.insert("current_name", zbus::Variant::from(current_name));
+    options.insert("filters", zbus::Variant::from(portal_filters));
+    options.insert("current_filter", zbus::Variant::from(default_filter));
 
     if let Some(folder) = current_folder {
         let mut folder_bytes = folder.as_os_str().as_encoded_bytes().to_vec();
         folder_bytes.push(0);
-        options.insert("current_folder", zbus::zvariant::Value::from(folder_bytes));
+        options.insert("current_folder", zbus::Variant::from(folder_bytes));
     }
 
-    let _: zbus::zvariant::OwnedObjectPath =
-        file_chooser_proxy.call("SaveFile", &("", title, &options))?;
+    let _: zbus::OwnedObjectPath = file_chooser_proxy
+        .call("SaveFile", &("", title, &options))
+        .await?;
 
-    if let Some(msg) = signal_iter.next() {
-        let (response_code, results): (u32, HashMap<String, OwnedValue>) =
+    if let Some(msg) = responses.next().await {
+        let (response_code, results): (u32, HashMap<String, OwnedVariant>) =
             msg.body().deserialize()?;
         if response_code == 0
             && let Some(uris_val) = results.get("uris")
@@ -362,7 +380,7 @@ mod tests {
             "JPEG Image (*.jpg, *.jpeg)".to_string(),
             vec![(0, "*.jpg".to_string())],
         );
-        let val = zbus::zvariant::Value::from(pf.clone());
+        let val = zbus::Variant::from(pf.clone());
         let owned = val.try_to_owned().unwrap();
         let deserialized: PortalFilter = owned.try_into().unwrap();
         assert_eq!(deserialized.0, "JPEG Image (*.jpg, *.jpeg)");

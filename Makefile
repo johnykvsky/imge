@@ -31,7 +31,7 @@ RESET := \033[0m
 MIME_TYPES := image/png image/jpeg image/webp image/bmp image/x-bmp image/gif image/tiff image/x-icon image/vnd.microsoft.icon image/heic image/heif
 MIME_LIST  := image/png;image/jpeg;image/webp;image/bmp;image/x-bmp;image/gif;image/tiff;image/x-icon;image/vnd.microsoft.icon;image/heic;image/heif;
 
-.PHONY: all help build release dev run check test bench clean distclean install install-desktop associate-mime uninstall bundle-macos install-macos uninstall-macos
+.PHONY: all help build release dev run check test bench packages clean distclean install install-desktop associate-mime uninstall bundle-macos install-macos uninstall-macos
 
 all: build
 
@@ -45,6 +45,7 @@ help:
 	@echo -e "  $(GREEN)make check$(RESET)           Fast compilation verification via cargo check"
 	@echo -e "  $(GREEN)make test$(RESET)            Run test suite"
 	@echo -e "  $(GREEN)make bench$(RESET)           Run automated benchmarks (startup, memory, engine)"
+	@echo -e "  $(GREEN)make packages$(RESET)        List newer versions of dependencies (changes nothing)"
 	@echo -e "  $(GREEN)make install$(RESET)         Install binary to $(BIN_DIR)/imge"
 	@echo -e "  $(GREEN)make install-desktop$(RESET) Install desktop launcher, icon, and register file associations"
 	@echo -e "  $(GREEN)make associate-mime$(RESET)  Set imge as default viewer for all supported image types"
@@ -78,6 +79,10 @@ check:
 # Test suite
 test:
 	$(CARGO) test
+
+# List newer versions of dependencies (read-only, Cargo.lock untouched)
+packages:
+	@sh scripts/packages.sh
 
 # Automated benchmarks
 bench: release
