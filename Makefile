@@ -15,6 +15,10 @@ APP_DIR ?= $(PREFIX)/share/applications
 TARGET_DIR = target
 RELEASE_BIN = $(TARGET_DIR)/release/imge
 DEBUG_BIN = $(TARGET_DIR)/debug/imge
+# Keep local paths (home directory, username) out of release binaries.
+# Note: Cargo ignores build.rustflags when the RUSTFLAGS environment variable is set.
+CARGO_HOME_DIR := $(or $(CARGO_HOME),$(HOME)/.cargo)
+REMAP_PATHS = --config 'build.rustflags=["--remap-path-prefix=$(CARGO_HOME_DIR)=/cargo","--remap-path-prefix=$(CURDIR)=/imge"]'
 # macOS bundle settings
 MACOS_APP = $(TARGET_DIR)/imge.app
 MACOS_INSTALL_DIR ?= /Applications
@@ -61,7 +65,7 @@ build: release
 
 release:
 	@echo -e "$(CYAN)Building optimized release binary...$(RESET)"
-	$(CARGO) build --release
+	$(CARGO) build --release $(REMAP_PATHS)
 	@echo -e "$(GREEN)Release build ready: $(RELEASE_BIN)$(RESET)"
 
 # Build and run with optional file parameter: make run FILE=/path/to/image.png

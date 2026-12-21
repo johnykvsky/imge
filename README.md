@@ -4,7 +4,7 @@ A fast, lightweight, and easy-to-use native image viewer and manipulation applic
 
 Designed for quick edits without unnecessary complexity: open, paste from clipboard, crop, resize, rotate, flip, and export to any popular image format. No layers, no heavy drawing tools, minimal memory footprint.
 
-![Version](https://img.shields.io/badge/version-v0.0.5-brightgreen)
+![Version](https://img.shields.io/badge/version-v0.0.6-brightgreen)
 ![imge](https://img.shields.io/badge/Language-Rust-orange)
 ![GUI](https://img.shields.io/badge/GUI-egui%20%2F%20eframe-blue)
 ![Engine](https://img.shields.io/badge/Engine-image--rs-green)
@@ -81,7 +81,7 @@ On macOS, use **Cmd** wherever the table below lists `Ctrl`.
 
 ## Performance
 
-Measured on an AMD Ryzen 7 5800H under X11. Results vary with hardware and graphics drivers.
+Measured on a mid-range laptop running Linux. Results vary with hardware and graphics drivers.
 
 | Opening | Time to window | Private memory | Total memory (PSS) |
 | :--- | :--- | :--- | :--- |
@@ -143,6 +143,8 @@ To build the optimized release binary directly with Cargo:
 ```bash
 cargo build --release
 ```
+Unlike `make build`, this leaves local paths (including your username) in the binary, so use `make build` for binaries you plan to share.
+
 The compiled binary will be located at:
 ```bash
 target/release/imge
