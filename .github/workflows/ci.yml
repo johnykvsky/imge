@@ -17,7 +17,7 @@ jobs:
     steps:
       - name: Install dependencies
         run: pacman -Syu --noconfirm --needed base-devel git rust libjpeg-turbo pkgconf
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
@@ -31,7 +31,7 @@ jobs:
     steps:
       - name: Install dependencies
         run: brew install jpeg-turbo pkgconf
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust components
         run: rustup component add rustfmt clippy
       - name: Format
@@ -50,7 +50,7 @@ jobs:
     steps:
       - name: Install dependencies
         run: pacman -Syu --noconfirm --needed base-devel git rustup libjpeg-turbo pkgconf
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Keep in sync with `rust-version` in Cargo.toml.
       - name: Install Rust 1.89
         run: rustup toolchain install 1.89 --profile minimal
