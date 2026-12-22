@@ -88,8 +88,8 @@ impl Action {
 /// Detects copy and paste.
 ///
 /// egui-winit swallows the Ctrl+C / Ctrl+V key presses. Copy arrives as `Event::Copy`.
-/// Paste arrives as `Event::Paste` only if the clipboard holds text; for an image-only
-/// clipboard the key release is all we get. `text_pasted` remembers across frames that
+/// Paste arrives as `Event::Paste` or `Event::PasteImage` if egui can read the clipboard;
+/// otherwise (such as for an empty text) the key release is all we get. `text_pasted` remembers across frames that
 /// the press was already handled, so the release does not paste a second time.
 fn clipboard_actions(events: &[Event], text_pasted: &mut bool) -> Vec<Action> {
     let mut actions = Vec::new();
@@ -103,7 +103,7 @@ fn clipboard_actions(events: &[Event], text_pasted: &mut bool) -> Vec<Action> {
             } => {
                 actions.push(Action::Copy);
             }
-            Event::Paste(_) => {
+            Event::Paste(_) | Event::PasteImage(_) => {
                 *text_pasted = true;
                 actions.push(Action::Paste);
             }
@@ -215,6 +215,14 @@ mod tests {
         let press = [Event::Paste("file:///a.png".into())];
         assert_eq!(clipboard_actions(&press, &mut flag), [Action::Paste]);
         assert!(clipboard_actions(&[release(Key::V, cmd_mods())], &mut flag).is_empty());
+    }
+
+    #[test]
+    fn image_paste_event_fires_once() {
+        let mut flag = false;
+        let image = std::sync::Arc::new(eframe::egui::ColorImage::example());
+        let events = [Event::PasteImage(image), release(Key::V, cmd_mods())];
+        assert_eq!(clipboard_actions(&events, &mut flag), [Action::Paste]);
     }
 
     #[test]

@@ -6,10 +6,21 @@ use std::path::PathBuf;
 
 use crate::atomic_file::write_atomic;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// Decode the previous and next images in the background. Faster browsing, more memory.
     pub preload: bool,
+    /// Last quality chosen for saving JPEGs, 1 to 100.
+    pub jpeg_quality: u8,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            preload: false,
+            jpeg_quality: 90,
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -54,17 +65,28 @@ impl Settings {
     fn parse(text: &str) -> Self {
         let mut settings = Self::default();
         for line in text.lines() {
-            if let Some((key, value)) = line.split_once('=')
-                && key.trim() == "preload"
-            {
-                settings.preload = value.trim() == "true";
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "preload" => settings.preload = value == "true",
+                "jpeg_quality" => {
+                    if let Ok(quality) = value.parse::<u8>() {
+                        settings.jpeg_quality = quality.clamp(1, 100);
+                    }
+                }
+                _ => {}
             }
         }
         settings
     }
 
     fn serialize(&self) -> String {
-        format!("preload={}\n", self.preload)
+        format!(
+            "preload={}\njpeg_quality={}\n",
+            self.preload, self.jpeg_quality
+        )
     }
 }
 
@@ -75,7 +97,10 @@ mod tests {
     #[test]
     fn round_trips() {
         for preload in [true, false] {
-            let settings = Settings { preload };
+            let settings = Settings {
+                preload,
+                jpeg_quality: 75,
+            };
             assert_eq!(Settings::parse(&settings.serialize()), settings);
         }
     }
@@ -84,6 +109,8 @@ mod tests {
     fn falls_back_to_defaults() {
         assert_eq!(Settings::parse(""), Settings::default());
         assert_eq!(Settings::parse("garbage\nunknown=1"), Settings::default());
+        assert_eq!(Settings::parse("jpeg_quality=abc").jpeg_quality, 90);
+        assert_eq!(Settings::parse("jpeg_quality=0").jpeg_quality, 1);
         assert!(!Settings::default().preload);
         assert!(Settings::parse(" preload = true ").preload);
     }

@@ -52,7 +52,7 @@ jobs:
         run: pacman -Syu --noconfirm --needed base-devel git rustup libjpeg-turbo pkgconf
       - uses: actions/checkout@v7
       # Keep in sync with `rust-version` in Cargo.toml.
-      - name: Install Rust 1.89
-        run: rustup toolchain install 1.89 --profile minimal
+      - name: Install Rust 1.95
+        run: rustup toolchain install 1.95 --profile minimal
       - name: Check
-        run: cargo +1.89 check --all-targets --locked
+        run: cargo +1.95 check --all-targets --locked

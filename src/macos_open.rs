@@ -78,7 +78,7 @@ fn path_from_descriptor(desc: &NSAppleEventDescriptor) -> Option<PathBuf> {
         let text = text.to_string();
         if let Some(rest) = text.strip_prefix("file://") {
             let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-            return Some(crate::paths::parse_image_path(&format!("file://{rest}")));
+            return Some(crate::paths::parse_image_path(format!("file://{rest}")));
         }
         if !text.is_empty() {
             return Some(PathBuf::from(text));

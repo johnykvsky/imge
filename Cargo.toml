@@ -1,9 +1,9 @@
 [package]
 name = "imge"
-version = "0.0.6"
+version = "0.0.7"
 default-run = "imge"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 description = "Fast, lightweight native image viewer and manipulation application inspired by IrfanView"
 license = "MIT"
 readme = "README.md"
@@ -11,17 +11,20 @@ keywords = ["image-viewer", "image-editor", "irfanview", "gui", "egui"]
 categories = ["graphics", "gui"]
 
 [dependencies]
-eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow"] }
+# Only to enable the font that has the toolbar icons.
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff", "ico", "gif"] }
 arboard = "3.4"
-rfd = "0.17"
+rfd = "0.18"
 kamadak-exif = "0.6.1"
+moxcms = "0.8"
 turbojpeg = { version = "1.5.1", default-features = false, features = ["pkg-config"] }
 libc = "0.2"
 fast_image_resize = { version = "6", features = ["image"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 raw-window-handle = "0.6"
 x11rb = { version = "0.14", default-features = false, features = ["dl-libxcb", "allow-unsafe-code"] }
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }

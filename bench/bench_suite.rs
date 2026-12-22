@@ -1,4 +1,6 @@
-use imge::image_engine::{ImageEngine, JpegLosslessOp, LosslessJpegConfig, ResizeFilter};
+use imge::image_engine::{
+    EdgePolicy, ImageEngine, JpegLosslessOp, LosslessJpegConfig, ResizeFilter,
+};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -146,7 +148,7 @@ fn main() {
     let config = LosslessJpegConfig {
         op: JpegLosslessOp::Rot90,
         create_backup: false,
-        trim_partial_mcu: false,
+        edges: EdgePolicy::Keep,
         reset_exif_orientation: false,
         destination_path: Some(PathBuf::from("/tmp/imge_bench_4k_lossless.jpg")),
     };

@@ -1,15 +1,24 @@
 use eframe::egui;
 use image::{DynamicImage, RgbaImage};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::actions::{self, Action, FULLSCREEN_LABEL, MOD_KEY_LABEL};
-use crate::dialogs::{DiscardModal, ImageInfoModal, LosslessJpegModal, QualityModal, ResizeModal};
-use crate::image_engine::{ImageEngine, JpegLosslessOp, LosslessJpegConfig, decode_file};
+use crate::dialogs::{
+    DiscardAnswer, DiscardModal, ImageInfoModal, LosslessJpegModal, QualityModal, ResizeModal,
+    SaveAnswer, SaveQuestion, SaveQuestionModal,
+};
+use crate::image_engine::{
+    EdgePolicy, ImageEngine, JpegLosslessOp, JpegOptions, LoadedImage, LosslessError,
+    LosslessJpegConfig, SavedFile, decode_file, is_jpeg_path,
+};
 use crate::paths::parse_image_path;
-use crate::prefetch::Prefetcher;
+use crate::prefetch::{Entry, Prefetcher};
+use crate::save_dialog::{SaveTarget, prompt_save_file};
 use crate::settings::Settings;
-use crate::viewer::ImageViewer;
+use crate::viewer::{CanvasStatus, ImageViewer};
 
 const SUPPORTED_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif", "ico", "heic", "heif",
@@ -25,6 +34,81 @@ fn is_supported(path: &Path) -> bool {
         .is_some_and(|ext| SUPPORTED_EXTS.contains(&ext.to_lowercase().as_str()))
 }
 
+/// Work that finishes sooner than this appears instant, without a "Loading" flicker.
+const INSTANT: Duration = Duration::from_millis(30);
+const MAX_QUEUED_ACTIONS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    /// Reads or computes something; safe to abandon.
+    Read,
+    /// Writes a file; quitting has to wait.
+    Write,
+    /// Waits for the user in a system file dialog.
+    Dialog,
+}
+
+/// Slow work running on another thread, so the window stays responsive.
+struct Job {
+    kind: JobKind,
+    label: String,
+    result: Receiver<JobResult>,
+}
+
+enum JobResult {
+    Loaded {
+        path: PathBuf,
+        loaded: LoadedImage,
+        /// Files passed over because they could not be read.
+        skipped: Vec<PathBuf>,
+        /// Replaces the usual "Loaded ..." message.
+        message: Option<String>,
+    },
+    Resized(Result<DynamicImage, String>),
+    Saved(Result<SavedFile, String>),
+    PartialEdge(LosslessJpegConfig),
+    OpenPicked(Option<PathBuf>),
+    SavePicked(Option<SaveTarget>),
+    LosslessOutputPicked(Option<SaveTarget>),
+    Failed(String),
+}
+
+/// Decodes the first readable file of `paths`. `cached` belongs to the first path.
+fn load_first(
+    paths: Vec<PathBuf>,
+    mut cached: Option<Entry>,
+    message: Option<String>,
+) -> JobResult {
+    let mut skipped = Vec::new();
+    let mut first_error = None;
+    for path in paths {
+        let loaded = match cached.take().and_then(|entry| entry.resolve(&path)) {
+            Some(loaded) => Ok(loaded),
+            None => decode_file(&path),
+        };
+        match loaded {
+            Ok(loaded) => {
+                return JobResult::Loaded {
+                    path,
+                    loaded,
+                    skipped,
+                    message,
+                };
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+                skipped.push(path);
+            }
+        }
+    }
+    let error = first_error.unwrap_or_else(|| "nothing to open".to_string());
+    JobResult::Failed(if skipped.len() > 1 {
+        format!("No other readable image in this folder ({error})")
+    } else {
+        format!("Error: {error}")
+    })
+}
+
 pub struct ImgeApp {
     pub engine: ImageEngine,
     pub viewer: ImageViewer,
@@ -33,6 +117,17 @@ pub struct ImgeApp {
     pub info_modal: ImageInfoModal,
     pub lossless_modal: LosslessJpegModal,
     pub discard_modal: DiscardModal,
+    pub save_question: SaveQuestionModal,
+
+    ctx: egui::Context,
+    job: Option<Job>,
+    /// Actions requested while a job was running.
+    queue: VecDeque<Action>,
+    /// Runs once the image is saved; dropped if saving is cancelled or fails.
+    after_save: Option<Action>,
+    /// We put an image on the clipboard, which X11 clipboards lose if we just exit.
+    owns_clipboard: bool,
+    quitting: bool,
 
     texture: Option<egui::TextureHandle>,
     /// Set when the image changes; the upload happens during the next frame.
@@ -54,7 +149,7 @@ pub struct ImgeApp {
 }
 
 impl ImgeApp {
-    pub fn new(initial_path: Option<PathBuf>) -> Self {
+    pub fn new(initial_path: Option<PathBuf>, ctx: &egui::Context) -> Self {
         let mut app = Self {
             engine: ImageEngine::new(),
             viewer: ImageViewer::new(),
@@ -63,6 +158,13 @@ impl ImgeApp {
             info_modal: ImageInfoModal::default(),
             lossless_modal: LosslessJpegModal::default(),
             discard_modal: DiscardModal::default(),
+            save_question: SaveQuestionModal::default(),
+            ctx: ctx.clone(),
+            job: None,
+            queue: VecDeque::new(),
+            after_save: None,
+            owns_clipboard: false,
+            quitting: false,
             texture: None,
             texture_dirty: false,
             prefetch: Prefetcher::default(),
@@ -79,13 +181,131 @@ impl ImgeApp {
             first_frame: true,
         };
 
-        if let Some(path) = initial_path
-            && path.exists()
-        {
-            app.load_file(&path);
+        if let Some(path) = initial_path {
+            if path.exists() {
+                app.load_file(&path);
+            } else {
+                app.status_message = format!("File not found: {}", path.display());
+                eprintln!("imge: file not found: {}", path.display());
+            }
         }
 
         app
+    }
+
+    /// Runs `work` on another thread and hands its result to `finish_job`.
+    fn start_job(
+        &mut self,
+        kind: JobKind,
+        label: impl Into<String>,
+        work: impl FnOnce() -> JobResult + Send + 'static,
+    ) {
+        // macOS only allows file dialogs on the main thread.
+        if cfg!(target_os = "macos") && kind == JobKind::Dialog {
+            let result = work();
+            self.finish_job(result);
+            return;
+        }
+
+        let (sender, result) = channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+            ctx.request_repaint();
+        });
+        if kind != JobKind::Dialog {
+            match result.recv_timeout(INSTANT) {
+                Ok(result) => return self.finish_job(result),
+                Err(RecvTimeoutError::Disconnected) => return self.job_crashed(),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        self.job = Some(Job {
+            kind,
+            label: label.into(),
+            result,
+        });
+    }
+
+    /// Picks up the result of a finished job, then runs the actions that waited for it.
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.job {
+            match job.result.try_recv() {
+                Ok(result) => {
+                    self.job = None;
+                    self.finish_job(result);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.job = None;
+                    self.job_crashed();
+                }
+                Err(TryRecvError::Empty) => return,
+            }
+            ctx.request_repaint();
+        }
+        while self.job.is_none() && !self.modal_open() {
+            let Some(action) = self.queue.pop_front() else {
+                break;
+            };
+            self.perform(action, ctx);
+        }
+        if self.modal_open() {
+            self.queue.clear();
+        }
+    }
+
+    fn job_crashed(&mut self) {
+        self.finish_job(JobResult::Failed("Error: operation failed".to_string()));
+    }
+
+    fn finish_job(&mut self, result: JobResult) {
+        match result {
+            JobResult::Loaded {
+                path,
+                loaded,
+                skipped,
+                message,
+            } => self.show_loaded(path, loaded, &skipped, message),
+            JobResult::Resized(Ok(image)) => {
+                self.engine.finish_edit(image);
+                let (w, h) = self.engine.dimensions();
+                self.update_texture();
+                self.needs_fit = true;
+                self.status_message = format!("Resized to {w} × {h} px");
+            }
+            JobResult::Resized(Err(e)) => self.fail(format!("Resize error: {e}")),
+            JobResult::Saved(Ok(saved)) => {
+                let path = saved.path.clone();
+                self.engine.finish_save(saved);
+                self.update_directory_list(&path);
+                self.status_message = format!("Saved {}", self.engine.file_name());
+                if let Some(action) = self.after_save.take() {
+                    // Goes first: it was requested before anything that is queued.
+                    self.queue.push_front(action);
+                    self.ctx.request_repaint();
+                }
+            }
+            JobResult::Saved(Err(e)) => self.fail(format!("Save Error: {e}")),
+            JobResult::PartialEdge(config) => {
+                self.lossless_modal
+                    .open_with_edge_warning(&config, self.engine.file_path.clone());
+            }
+            JobResult::OpenPicked(Some(path)) => self.load_file(&path),
+            JobResult::SavePicked(Some(target)) => self.save_to(target),
+            JobResult::LosslessOutputPicked(Some(target)) => {
+                self.lossless_modal.set_output(Some(target.path));
+            }
+            JobResult::SavePicked(None) => self.after_save = None,
+            JobResult::OpenPicked(None) | JobResult::LosslessOutputPicked(None) => {}
+            JobResult::Failed(message) => self.fail(message),
+        }
+    }
+
+    /// Reports a failure and drops the actions that relied on success.
+    fn fail(&mut self, message: String) {
+        self.status_message = message;
+        self.after_save = None;
+        self.queue.retain(|action| *action == Action::Quit);
     }
 
     pub fn load_file(&mut self, path: &Path) {
@@ -96,30 +316,54 @@ impl ImgeApp {
                 .map(|cwd| cwd.join(path))
                 .unwrap_or_else(|_| path.to_path_buf())
         };
+        self.load_first_of(vec![abs_path], None);
+    }
 
-        let loaded = match self.prefetch.take(&abs_path) {
-            Some(loaded) => Ok(loaded),
-            None => decode_file(&abs_path),
+    /// Loads the first of `paths` that can be read.
+    fn load_first_of(&mut self, paths: Vec<PathBuf>, message: Option<String>) {
+        let Some(first) = paths.first() else {
+            return;
         };
-        match loaded {
-            Ok(loaded) => {
-                // Keep the image we are leaving, in case the user goes back.
-                if let Some((old_path, old)) = self.engine.take_pristine() {
-                    self.prefetch.insert(old_path, old);
-                }
-                self.engine.set_loaded(abs_path.clone(), loaded);
-                self.update_directory_list(&abs_path);
-                self.prefetch_neighbors();
-                self.update_texture();
-                self.needs_fit = true;
-                let index_info = match (self.dir_index, self.dir_files.len()) {
-                    (Some(idx), total) if total > 1 => format!(" [{}/{}]", idx + 1, total),
-                    _ => String::new(),
-                };
-                self.status_message = format!("Loaded {}{}", self.engine.file_name(), index_info);
+        let name = first.file_name().unwrap_or_default().to_string_lossy();
+        let label = format!("Loading {name}...");
+        let cached = self.prefetch.take(first);
+        self.start_job(JobKind::Read, label, move || {
+            load_first(paths, cached, message)
+        });
+    }
+
+    fn show_loaded(
+        &mut self,
+        path: PathBuf,
+        loaded: LoadedImage,
+        skipped: &[PathBuf],
+        message: Option<String>,
+    ) {
+        // Keep the image we are leaving, in case the user goes back.
+        if let Some((old_path, old)) = self.engine.take_pristine() {
+            self.prefetch.insert(old_path, old);
+        }
+        self.engine.set_loaded(path.clone(), loaded);
+        self.update_directory_list(&path);
+        self.prefetch_neighbors();
+        self.update_texture();
+        self.needs_fit = true;
+
+        self.status_message = message.unwrap_or_else(|| {
+            let index_info = match (self.dir_index, self.dir_files.len()) {
+                (Some(idx), total) if total > 1 => format!(" [{}/{}]", idx + 1, total),
+                _ => String::new(),
+            };
+            format!("Loaded {}{}", self.engine.file_name(), index_info)
+        });
+        match skipped {
+            [] => {}
+            [one] => {
+                let name = one.file_name().unwrap_or_default().to_string_lossy();
+                self.status_message += &format!(" (skipped unreadable {name})");
             }
-            Err(e) => {
-                self.status_message = format!("Error: {e}");
+            many => {
+                self.status_message += &format!(" (skipped {} unreadable files)", many.len());
             }
         }
     }
@@ -236,9 +480,9 @@ impl ImgeApp {
             for line in text.lines() {
                 let path = parse_image_path(line.trim());
                 if path.is_file() && is_supported(&path) {
-                    self.load_file(&path);
-                    self.status_message =
-                        format!("Pasted from clipboard: {}", self.engine.file_name());
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    let message = format!("Pasted from clipboard: {name}");
+                    self.load_first_of(vec![path], Some(message));
                     return;
                 }
             }
@@ -278,6 +522,7 @@ impl ImgeApp {
                 };
                 if clipboard.set_image(img_data).is_ok() {
                     self.status_message = status_msg;
+                    self.owns_clipboard = true;
                     return;
                 }
             }
@@ -305,47 +550,52 @@ impl ImgeApp {
             None => crate::save_dialog::generate_new_filename(),
         };
 
-        let starting_dir = self.engine.file_path.as_ref().and_then(|p| p.parent());
+        let starting_dir = self
+            .engine
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
         let current_ext = self
             .engine
             .file_path
             .as_ref()
             .and_then(|p| p.extension())
-            .and_then(|e| e.to_str());
+            .and_then(|e| e.to_str())
+            .map(str::to_string);
 
-        if let Some(selected) = crate::save_dialog::prompt_save_file(
-            "Save Image As",
-            &suggested_name,
-            starting_dir,
-            current_ext,
-        ) {
-            self.handle_save_target(selected);
+        self.start_job(JobKind::Dialog, "Choosing where to save...", move || {
+            JobResult::SavePicked(prompt_save_file(
+                "Save Image As",
+                &suggested_name,
+                starting_dir.as_deref(),
+                current_ext.as_deref(),
+            ))
+        });
+    }
+
+    /// Saves to `target`, first asking about anything that would be lost.
+    fn save_to(&mut self, target: SaveTarget) {
+        let SaveTarget { path, confirmed } = target;
+        if !confirmed && path.exists() {
+            self.save_question.open(SaveQuestion::Overwrite(path));
+        } else if self.engine.is_multi_frame() && self.engine.file_path.as_ref() == Some(&path) {
+            self.save_question.open(SaveQuestion::DropFrames(path));
+        } else {
+            self.choose_quality_and_save(path);
         }
     }
 
-    fn handle_save_target(&mut self, mut path: PathBuf) {
-        if path.extension().is_none() {
-            let fallback_ext = self
-                .engine
-                .file_path
-                .as_ref()
-                .filter(|p| !crate::heic::is_heic_extension(p))
-                .and_then(|p| p.extension())
-                .and_then(|e| e.to_str())
-                .unwrap_or("png");
-            path.set_extension(fallback_ext);
-        }
-
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-
-        if ext == "jpg" || ext == "jpeg" {
-            self.quality_modal.open(path);
+    fn choose_quality_and_save(&mut self, path: PathBuf) {
+        if is_jpeg_path(&path) {
+            // Saving a JPEG recompresses it, so let the user pick the quality.
+            self.quality_modal.open(
+                path,
+                self.settings.jpeg_quality,
+                self.engine.has_transparency(),
+            );
         } else {
-            self.perform_save(&path, 90);
+            self.perform_save(&path, JpegOptions::default());
         }
     }
 
@@ -360,23 +610,23 @@ impl ImgeApp {
         } else if self.engine.is_heic_file() {
             // HEIC is read-only; save as one of the writable formats instead.
             self.save_as();
-        } else if self.engine.is_jpeg_file() {
-            // Overwriting a JPEG recompresses it, so let the user pick the quality.
-            self.quality_modal.open(path);
         } else {
-            self.perform_save(&path, 90);
+            self.save_to(SaveTarget {
+                path,
+                confirmed: true,
+            });
         }
     }
 
-    fn perform_save(&mut self, path: &Path, quality: u8) {
-        match self.engine.save(path, quality) {
-            Ok(()) => {
-                self.update_directory_list(path);
-                self.status_message = format!("Saved {}", self.engine.file_name());
+    fn perform_save(&mut self, path: &Path, options: JpegOptions) {
+        match self.engine.save_job(path, options) {
+            Ok(job) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.start_job(JobKind::Write, format!("Saving {name}..."), move || {
+                    JobResult::Saved(job.run())
+                });
             }
-            Err(e) => {
-                self.status_message = format!("Save Error: {e}");
-            }
+            Err(e) => self.fail(format!("Save Error: {e}")),
         }
     }
 
@@ -390,26 +640,60 @@ impl ImgeApp {
         }
     }
 
-    /// Loads the image `step` places away in the current directory.
+    /// Loads the image `step` places away in the current directory, passing over files
+    /// that cannot be read.
     fn browse(&mut self, step: isize) {
         let len = self.dir_files.len() as isize;
         if len == 0 {
             return;
         }
-        let next = match self.dir_index {
-            Some(i) => (i as isize + step).rem_euclid(len),
-            None => 0,
+        let (start, count) = match self.dir_index {
+            // Going around should not end up at the current image, unless it is the only one.
+            Some(i) => (i as isize + step, (len - 1).max(1)),
+            None => (0, len),
         };
-        let path = self.dir_files[next as usize].clone();
-        self.load_file(&path);
+        let paths = (0..count)
+            .map(|n| self.dir_files[(start + n * step).rem_euclid(len) as usize].clone())
+            .collect();
+        self.load_first_of(paths, None);
     }
 
-    /// Shows the status message and refreshes the canvas after a successful edit.
-    fn edited(&mut self, changed: bool, message: &str) {
-        if changed {
+    /// Applies an edit, then shows the message and refreshes the canvas if it changed anything.
+    fn edit(&mut self, message: &str, edit: impl FnOnce(&mut ImageEngine) -> bool) {
+        let old_size = self.engine.dimensions();
+        if edit(&mut self.engine) {
             self.update_texture();
+            self.needs_fit |= self.engine.dimensions() != old_size;
             self.status_message = message.to_string();
         }
+    }
+
+    /// Decides whether an action can run while a job is active, queueing it if it can wait.
+    fn allowed_during_job(&mut self, action: &Action) -> bool {
+        let Some(job) = &self.job else {
+            return true;
+        };
+        match action {
+            Action::ZoomIn
+            | Action::ZoomOut
+            | Action::Zoom100
+            | Action::ZoomFit
+            | Action::ClearSelection
+            | Action::ToggleFullscreen => return true,
+            Action::Quit if job.kind != JobKind::Write => return true,
+            _ => {}
+        }
+        if job.kind == JobKind::Dialog {
+            self.status_message = "Close the file dialog first".to_string();
+            return false;
+        }
+        // A held arrow key must not pile up images to load.
+        let browsing = matches!(action, Action::Next | Action::Prev);
+        let room = if browsing { 1 } else { MAX_QUEUED_ACTIONS };
+        if self.queue.len() < room || *action == Action::Quit {
+            self.queue.push_back(action.clone());
+        }
+        false
     }
 
     /// Runs an action, first asking for confirmation if it would lose unsaved changes.
@@ -421,6 +705,11 @@ impl ImgeApp {
             Action::Next | Action::Prev if self.dir_files.is_empty() => return,
             other => other,
         };
+        // An open dialog refers to the current image, so nothing may change underneath it.
+        if self.modal_open() || !self.allowed_during_job(&action) {
+            return;
+        }
+        self.after_save = None;
         if self.engine.is_modified && action.discards_image() {
             self.discard_modal.open(action);
             ctx.request_repaint();
@@ -432,26 +721,21 @@ impl ImgeApp {
     fn run(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::Open => {
-                if let Some(file) = rfd::FileDialog::new()
-                    .add_filter("Images", SUPPORTED_EXTS)
-                    .pick_file()
-                {
-                    self.load_file(&file);
-                }
+                self.start_job(JobKind::Dialog, "Choosing a file...", || {
+                    JobResult::OpenPicked(
+                        rfd::FileDialog::new()
+                            .add_filter("Images", SUPPORTED_EXTS)
+                            .pick_file(),
+                    )
+                });
             }
             Action::Load(path) => self.load_file(&path),
             Action::Paste => self.paste_from_clipboard(),
             Action::Copy => self.copy_to_clipboard(),
             Action::Save => self.save_current(),
             Action::SaveAs => self.save_as(),
-            Action::Undo => {
-                let changed = self.engine.undo();
-                self.edited(changed, "Undo");
-            }
-            Action::Redo => {
-                let changed = self.engine.redo();
-                self.edited(changed, "Redo");
-            }
+            Action::Undo => self.edit("Undo", ImageEngine::undo),
+            Action::Redo => self.edit("Redo", ImageEngine::redo),
             Action::Resize => {
                 if self.engine.has_image() {
                     let (w, h) = self.engine.dimensions();
@@ -460,22 +744,10 @@ impl ImgeApp {
             }
             Action::Crop => self.crop_to_selection(),
             Action::ClearSelection => self.viewer.clear_selection(),
-            Action::RotateCw => {
-                let changed = self.engine.rotate_cw();
-                self.edited(changed, "Rotated 90° CW");
-            }
-            Action::RotateCcw => {
-                let changed = self.engine.rotate_ccw();
-                self.edited(changed, "Rotated 90° CCW");
-            }
-            Action::FlipH => {
-                let changed = self.engine.flip_h();
-                self.edited(changed, "Flipped horizontally");
-            }
-            Action::FlipV => {
-                let changed = self.engine.flip_v();
-                self.edited(changed, "Flipped vertically");
-            }
+            Action::RotateCw => self.edit("Rotated 90° CW", ImageEngine::rotate_cw),
+            Action::RotateCcw => self.edit("Rotated 90° CCW", ImageEngine::rotate_ccw),
+            Action::FlipH => self.edit("Flipped horizontally", ImageEngine::flip_h),
+            Action::FlipV => self.edit("Flipped vertically", ImageEngine::flip_v),
             Action::Lossless(op) => self.apply_direct_lossless_op(op),
             Action::LosslessDialog => self.open_lossless_dialog(),
             Action::Info => {
@@ -498,9 +770,36 @@ impl ImgeApp {
             Action::Prev => self.browse(-1),
             // `perform` resolves Escape into a more specific action.
             Action::Escape => {}
-            Action::Quit => std::process::exit(0),
+            Action::Quit => self.quit(ctx),
         }
         ctx.request_repaint();
+    }
+
+    fn quit(&mut self, ctx: &egui::Context) {
+        if self.owns_clipboard && !cfg!(target_os = "macos") {
+            // Shutting down properly passes the copied image to the clipboard manager.
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            std::process::exit(0);
+        }
+    }
+
+    /// Handles a click on the window's close button.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.quitting || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        let writing = self.job.as_ref().is_some_and(|j| j.kind == JobKind::Write);
+        if self.engine.is_modified || writing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // The question must be visible, and replaces any other dialog.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            self.close_modals();
+            self.perform(Action::Quit, ctx);
+        } else {
+            self.quit(ctx);
+        }
     }
 
     fn toggle_preload(&mut self) {
@@ -514,40 +813,122 @@ impl ImgeApp {
         };
     }
 
-    fn modal_open(&self) -> bool {
-        self.resize_modal.is_open
-            || self.quality_modal.is_open
-            || self.info_modal.is_open
-            || self.lossless_modal.is_open
-            || self.discard_modal.is_open()
+    fn open_modals(&self) -> [bool; 6] {
+        [
+            self.resize_modal.is_open,
+            self.quality_modal.is_open,
+            self.info_modal.is_open,
+            self.lossless_modal.is_open,
+            self.discard_modal.is_open(),
+            self.save_question.is_open(),
+        ]
     }
 
-    /// Draws the open dialogs and applies whatever they were confirmed with.
+    fn modal_open(&self) -> bool {
+        self.open_modals().contains(&true)
+    }
+
+    fn close_modals(&mut self) {
+        self.resize_modal.is_open = false;
+        self.quality_modal.is_open = false;
+        self.info_modal.is_open = false;
+        self.lossless_modal.is_open = false;
+        self.save_question.close();
+        self.after_save = None;
+    }
+
+    /// Draws the open dialog and applies whatever it was confirmed with. Only one is
+    /// handled per frame, so a key press cannot also confirm the dialog that follows.
     fn show_modals(&mut self, ctx: &egui::Context) {
-        self.resize_modal.show(ctx);
-        if let Some((w, h, filter)) = self.resize_modal.should_apply.take()
-            && self.engine.resize(w, h, filter)
-        {
-            self.update_texture();
-            self.needs_fit = true;
-            self.status_message = format!("Resized to {w} × {h} px");
+        let open_before = self.open_modals();
+        if self.discard_modal.is_open() {
+            match self.discard_modal.show(ctx) {
+                Some(DiscardAnswer::Discard(action)) => self.run(action, ctx),
+                Some(DiscardAnswer::SaveFirst(action)) => {
+                    self.after_save = Some(action);
+                    self.save_current();
+                }
+                None => {}
+            }
+        } else if self.job.is_some() {
+            // A file dialog opened from one of our dialogs has to finish first.
+        } else if self.save_question.is_open() {
+            match self.save_question.show(ctx) {
+                Some(SaveAnswer::Yes(SaveQuestion::Overwrite(path))) => {
+                    self.save_to(SaveTarget {
+                        path,
+                        confirmed: true,
+                    });
+                }
+                Some(SaveAnswer::Yes(SaveQuestion::DropFrames(path))) => {
+                    self.choose_quality_and_save(path);
+                }
+                Some(SaveAnswer::SaveAs) => self.save_as(),
+                Some(SaveAnswer::Cancel) => self.after_save = None,
+                None => {}
+            }
+        } else if self.quality_modal.is_open {
+            self.quality_modal.show(ctx);
+            if let Some((path, options)) = self.quality_modal.should_apply.take() {
+                self.remember_quality(options.quality);
+                self.perform_save(&path, options);
+            } else if !self.quality_modal.is_open {
+                self.after_save = None;
+            }
+        } else if self.resize_modal.is_open {
+            self.resize_modal.show(ctx);
+            if let Some((w, h, filter)) = self.resize_modal.should_apply.take()
+                && let Some(job) = self.engine.resize_job(w, h, filter)
+            {
+                self.start_job(JobKind::Read, "Resizing...", move || {
+                    JobResult::Resized(job.run())
+                });
+            }
+        } else if self.info_modal.is_open {
+            self.info_modal.show(ctx);
+        } else if self.lossless_modal.is_open {
+            self.lossless_modal.show(ctx);
+            if let Some(config) = self.lossless_modal.should_apply.take() {
+                self.apply_lossless(config);
+            } else if std::mem::take(&mut self.lossless_modal.pick_output) {
+                self.pick_lossless_output();
+            }
         }
-
-        self.quality_modal.show(ctx);
-        if let Some((path, quality)) = self.quality_modal.should_apply.take() {
-            self.perform_save(&path, quality);
+        if self.open_modals() != open_before {
+            // Draw the dialog that follows, if any.
+            ctx.request_repaint();
         }
+    }
 
-        self.info_modal.show(ctx);
-
-        self.lossless_modal.show(ctx);
-        if let Some(config) = self.lossless_modal.should_apply.take() {
-            self.apply_lossless(&config);
+    fn remember_quality(&mut self, quality: u8) {
+        if self.settings.jpeg_quality != quality {
+            self.settings.jpeg_quality = quality;
+            // Not worth an error message: the image itself is still saved.
+            let _ = self.settings.save();
         }
+    }
 
-        if let Some(action) = self.discard_modal.show(ctx) {
-            self.run(action, ctx);
-        }
+    fn pick_lossless_output(&mut self) {
+        let source = self.engine.file_path.clone().unwrap_or_default();
+        let name = source
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        self.start_job(JobKind::Dialog, "Choosing where to save...", move || {
+            let target = prompt_save_file(
+                "Save Transformed Copy As",
+                &name,
+                source.parent(),
+                Some("jpg"),
+            );
+            JobResult::LosslessOutputPicked(target.map(|mut target| {
+                if !is_jpeg_path(&target.path) {
+                    target.path.set_extension("jpg");
+                }
+                target
+            }))
+        });
     }
 
     fn open_lossless_dialog(&mut self) {
@@ -568,36 +949,38 @@ impl ImgeApp {
             self.lossless_modal.op = op;
             return;
         }
-        self.apply_lossless(&LosslessJpegConfig {
+        self.apply_lossless(LosslessJpegConfig {
             op,
             create_backup: false,
-            trim_partial_mcu: false,
+            edges: EdgePolicy::Refuse,
             reset_exif_orientation: true,
             destination_path: None,
         });
     }
 
-    fn apply_lossless(&mut self, config: &LosslessJpegConfig) {
-        let op_desc = config.op.description();
-        match self.engine.apply_lossless_jpeg_transform(config) {
-            Ok(target_path) => {
-                self.load_file(&target_path);
-                self.status_message = format!("Losslessly transformed ({op_desc})");
+    fn apply_lossless(&mut self, config: LosslessJpegConfig) {
+        let job = match self.engine.lossless_job(config.clone()) {
+            Ok(job) => job,
+            Err(e) => return self.fail(format!("Lossless transform error: {e}")),
+        };
+        self.start_job(JobKind::Write, "Transforming...", move || {
+            let message = format!("Losslessly transformed ({})", config.op.description());
+            match job.run() {
+                Ok(path) => load_first(vec![path], None, Some(message)),
+                Err(LosslessError::PartialEdge) => JobResult::PartialEdge(config),
+                Err(e) => JobResult::Failed(format!("Lossless transform error: {e}")),
             }
-            Err(e) => {
-                self.status_message = format!("Lossless transform error: {e}");
-            }
-        }
+        });
     }
 
     fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if let Some(path) = dropped
-            .into_iter()
-            .filter_map(|f| f.path)
-            .find(|p| p.is_file())
-        {
-            self.perform(Action::Load(path), ctx);
+        if let Some(file) = dropped.iter().find(|f| f.path().is_file()) {
+            if self.modal_open() {
+                self.status_message = "Close the open dialog first".to_string();
+            } else {
+                self.perform(Action::Load(file.path().to_path_buf()), ctx);
+            }
         }
     }
 
@@ -833,18 +1216,18 @@ impl ImgeApp {
 }
 
 impl eframe::App for ImgeApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        #[cfg(target_os = "macos")]
-        for path in crate::macos_open::take_pending() {
-            self.perform(Action::Load(path), ctx);
-        }
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_job(ctx);
+        self.handle_close_request(ctx);
+    }
 
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.engine.is_modified {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.perform(Action::Quit, ctx);
-            } else {
-                std::process::exit(0);
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
+
+        #[cfg(target_os = "macos")]
+        if !self.modal_open() {
+            for path in crate::macos_open::take_pending() {
+                self.perform(Action::Load(path), ctx);
             }
         }
 
@@ -875,7 +1258,7 @@ impl eframe::App for ImgeApp {
         self.handle_drag_and_drop(ctx);
 
         if std::mem::take(&mut self.viewer.crop_requested) {
-            self.crop_to_selection();
+            self.perform(Action::Crop, ctx);
         }
 
         // Fullscreen shows only the image.
@@ -883,7 +1266,11 @@ impl eframe::App for ImgeApp {
         if !fullscreen {
             // Top Menu & Toolbar Panel
             let mut clicked = Vec::new();
-            egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
+            let modal_open = self.modal_open();
+            egui::Panel::top("top_panel").show(root, |ui| {
+                if modal_open {
+                    ui.disable();
+                }
                 self.menu_bar(ui, &mut clicked);
                 self.toolbar(ui, &mut clicked);
             });
@@ -892,9 +1279,16 @@ impl eframe::App for ImgeApp {
             }
 
             // Bottom Status Bar
-            egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
+            egui::Panel::bottom("bottom_panel").show(root, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(&self.status_message);
+                    if let Some(job) = &self.job {
+                        if job.kind != JobKind::Dialog {
+                            ui.spinner();
+                        }
+                        ui.label(&job.label);
+                    } else {
+                        ui.label(&self.status_message);
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(bytes) = self.engine.file_size_bytes() {
@@ -939,7 +1333,14 @@ impl eframe::App for ImgeApp {
             self.needs_fit = true;
             ctx.request_repaint();
         }
-        canvas.show(ctx, |ui| {
+        let status = if self.modal_open() {
+            CanvasStatus::Blocked
+        } else if self.job.as_ref().is_some_and(|j| j.kind == JobKind::Read) {
+            CanvasStatus::Loading
+        } else {
+            CanvasStatus::Ready
+        };
+        canvas.show(root, |ui| {
             let (w, h) = self.engine.dimensions();
             let tex_id = self.texture.as_ref().map(|t| t.id());
 
@@ -949,7 +1350,7 @@ impl eframe::App for ImgeApp {
                 self.needs_fit = false;
             }
 
-            self.viewer.ui(ui, tex_id, w, h);
+            self.viewer.ui(ui, tex_id, w, h, status);
         });
 
         self.update_title(ctx);
@@ -960,5 +1361,288 @@ impl eframe::App for ImgeApp {
                 eprintln!("[profile] First frame update() complete");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+
+    /// A directory that is removed when the test ends.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("imge_app_{}_{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn image(&self, name: &str, width: u32) -> PathBuf {
+            let path = self.0.join(name);
+            let image = RgbaImage::from_pixel(width, 10, Rgba([9, 9, 9, 255]));
+            DynamicImage::ImageRgba8(image)
+                .to_rgb8()
+                .save(&path)
+                .unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn app() -> (ImgeApp, egui::Context) {
+        let ctx = egui::Context::default();
+        (ImgeApp::new(None, &ctx), ctx)
+    }
+
+    /// Waits for running jobs and queued actions.
+    fn settle(app: &mut ImgeApp, ctx: &egui::Context) {
+        while app.job.is_some() || (!app.queue.is_empty() && !app.modal_open()) {
+            app.poll_job(ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn act(app: &mut ImgeApp, ctx: &egui::Context, action: Action) {
+        app.perform(action, ctx);
+        settle(app, ctx);
+    }
+
+    /// Runs one frame of the dialogs with a key pressed.
+    fn press(app: &mut ImgeApp, ctx: &egui::Context, key: egui::Key) {
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.show_modals(&ui.ctx().clone()));
+        // Nothing is painted here, and egui insists on that being deliberate.
+        output.textures_delta.clear();
+        settle(app, ctx);
+    }
+
+    #[test]
+    fn browsing_skips_unreadable_files() {
+        let dir = TempDir::new("browse");
+        let a = dir.image("a.png", 10);
+        std::fs::write(dir.0.join("b.png"), b"junk").unwrap();
+        dir.image("c.png", 30);
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+
+        act(&mut app, &ctx, Action::Next);
+        assert_eq!(app.engine.file_name(), "c.png");
+        assert!(app.status_message.contains("skipped unreadable b.png"));
+        act(&mut app, &ctx, Action::Prev);
+        assert_eq!(app.engine.file_name(), "a.png");
+
+        // Nothing else to show: stay, and say so.
+        std::fs::write(dir.0.join("c.png"), b"junk").unwrap();
+        act(&mut app, &ctx, Action::Next);
+        assert_eq!(app.engine.file_name(), "a.png");
+        assert!(app.status_message.contains("No other readable image"));
+    }
+
+    #[test]
+    fn fonts_have_the_toolbar_icons() {
+        let ctx = egui::Context::default();
+        let mut missing = String::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = egui::FontId::proportional(14.0);
+            missing = "📂📋💾↩↪📐✂⟳ℹ📁✔"
+                .chars()
+                .filter(|&c| !ui.ctx().fonts_mut(|f| f.has_glyph(&font, c)))
+                .collect();
+        });
+        output.textures_delta.clear();
+        assert_eq!(missing, "");
+    }
+
+    #[test]
+    fn missing_file_is_reported() {
+        let app = ImgeApp::new(Some("/nonexistent/x.png".into()), &egui::Context::default());
+        assert_eq!(app.status_message, "File not found: /nonexistent/x.png");
+    }
+
+    #[test]
+    fn open_dialog_blocks_other_actions() {
+        let dir = TempDir::new("modal");
+        let a = dir.image("a.jpg", 10);
+        let b = dir.image("b.jpg", 20);
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+        act(&mut app, &ctx, Action::FlipH);
+        act(&mut app, &ctx, Action::Save);
+        assert!(app.quality_modal.is_open);
+
+        act(&mut app, &ctx, Action::Load(b));
+        act(&mut app, &ctx, Action::RotateCw);
+        assert_eq!(app.engine.file_path.as_ref(), Some(&a));
+        assert_eq!(app.engine.dimensions(), (10, 10));
+
+        press(&mut app, &ctx, egui::Key::Enter);
+        assert!(!app.modal_open());
+        assert!(!app.engine.is_modified);
+    }
+
+    #[test]
+    fn unconfirmed_overwrite_asks_first() {
+        let dir = TempDir::new("overwrite");
+        let a = dir.image("a.png", 10);
+        let existing = dir.image("b.png", 20);
+        let before = std::fs::read(&existing).unwrap();
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+
+        let target = |confirmed| SaveTarget {
+            path: existing.clone(),
+            confirmed,
+        };
+        app.save_to(target(false));
+        settle(&mut app, &ctx);
+        assert!(app.save_question.is_open());
+        press(&mut app, &ctx, egui::Key::Escape);
+        assert!(!app.modal_open());
+        assert_eq!(std::fs::read(&existing).unwrap(), before);
+
+        app.save_to(target(true));
+        settle(&mut app, &ctx);
+        assert_ne!(std::fs::read(&existing).unwrap(), before);
+    }
+
+    #[test]
+    fn saving_over_an_animation_asks_first() {
+        let dir = TempDir::new("animation");
+        let path = dir.0.join("a.gif");
+        let mut encoder =
+            image::codecs::gif::GifEncoder::new(std::fs::File::create(&path).unwrap());
+        for shade in [0, 200] {
+            let frame = RgbaImage::from_pixel(8, 8, Rgba([shade, shade, shade, 255]));
+            encoder.encode_frame(image::Frame::new(frame)).unwrap();
+        }
+        drop(encoder);
+        let before = std::fs::read(&path).unwrap();
+
+        let (mut app, ctx) = app();
+        app.load_file(&path);
+        settle(&mut app, &ctx);
+        act(&mut app, &ctx, Action::FlipH);
+        act(&mut app, &ctx, Action::Save);
+        assert!(app.save_question.is_open());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn saving_from_the_unsaved_changes_dialog_continues_the_action() {
+        let dir = TempDir::new("discard");
+        let a = dir.image("a.png", 10);
+        let b = dir.image("b.png", 20);
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+        act(&mut app, &ctx, Action::Crop); // no selection: nothing happens
+        assert!(!app.engine.is_modified);
+        act(&mut app, &ctx, Action::RotateCw);
+
+        act(&mut app, &ctx, Action::Next);
+        assert!(app.discard_modal.is_open());
+        press(&mut app, &ctx, egui::Key::Escape);
+        assert_eq!(app.engine.file_path.as_ref(), Some(&a));
+
+        act(&mut app, &ctx, Action::Load(b.clone()));
+        press(&mut app, &ctx, egui::Key::Enter);
+        assert_eq!(app.engine.file_path.as_ref(), Some(&b));
+        assert_eq!(image::image_dimensions(&a).unwrap(), (10, 10));
+    }
+
+    #[test]
+    fn cancelled_save_keeps_the_image() {
+        let dir = TempDir::new("cancel");
+        let a = dir.image("a.jpg", 10);
+        let b = dir.image("b.jpg", 20);
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+        act(&mut app, &ctx, Action::FlipV);
+        act(&mut app, &ctx, Action::Load(b));
+        press(&mut app, &ctx, egui::Key::Enter); // save first
+        assert!(app.quality_modal.is_open, "Enter must not confirm both");
+        press(&mut app, &ctx, egui::Key::Escape);
+        assert_eq!(app.engine.file_path.as_ref(), Some(&a));
+        assert!(app.engine.is_modified);
+        assert!(app.after_save.is_none());
+    }
+
+    #[test]
+    fn rotating_and_undoing_refit_the_view() {
+        let dir = TempDir::new("refit");
+        let a = dir.image("a.png", 40);
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+        for (action, refits) in [
+            (Action::FlipH, false),
+            (Action::RotateCw, true),
+            (Action::Undo, true),
+        ] {
+            app.needs_fit = false;
+            act(&mut app, &ctx, action);
+            assert_eq!(app.needs_fit, refits);
+        }
+    }
+
+    #[test]
+    fn partial_edges_open_the_lossless_dialog() {
+        let dir = TempDir::new("lossless");
+        let a = dir.image("a.jpg", 43); // 43 × 10 does not fill whole blocks
+        let before = std::fs::read(&a).unwrap();
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+        act(&mut app, &ctx, Action::Lossless(JpegLosslessOp::Rot90));
+        assert!(app.lossless_modal.is_open);
+        assert!(app.lossless_modal.trim_partial_mcu);
+        assert_eq!(std::fs::read(&a).unwrap(), before);
+    }
+
+    #[test]
+    fn actions_wait_for_a_running_job() {
+        let (mut app, ctx) = app();
+        let slow = |kind| {
+            move |app: &mut ImgeApp| {
+                app.start_job(kind, "Working...", || {
+                    std::thread::sleep(Duration::from_millis(150));
+                    JobResult::Resized(Ok(DynamicImage::new_rgb8(4, 2)))
+                });
+            }
+        };
+        app.engine
+            .load_dynamic_image(DynamicImage::new_rgb8(8, 4), None);
+        slow(JobKind::Read)(&mut app);
+        app.perform(Action::RotateCw, &ctx);
+        assert_eq!(app.engine.dimensions(), (8, 4), "must wait");
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.dimensions(), (2, 4));
+
+        // Quitting must not interrupt a write.
+        slow(JobKind::Write)(&mut app);
+        app.perform(Action::Quit, &ctx);
+        assert_eq!(app.queue, [Action::Quit]);
+        app.queue.clear();
+        settle(&mut app, &ctx);
     }
 }

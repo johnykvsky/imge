@@ -1,10 +1,10 @@
-# imge `v0.0.3`
+# imge `v0.0.7`
 
 A fast, lightweight, and easy-to-use native image viewer and manipulation application for Linux (Manjaro, Arch, Ubuntu, Fedora, etc.) and macOS, built in **Rust** and inspired by IrfanView.
 
 Designed for quick edits without unnecessary complexity: open, paste from clipboard, crop, resize, rotate, flip, and export to any popular image format. No layers, no heavy drawing tools, minimal memory footprint.
 
-![Version](https://img.shields.io/badge/version-v0.0.6-brightgreen)
+![Version](https://img.shields.io/badge/version-v0.0.7-brightgreen)
 ![imge](https://img.shields.io/badge/Language-Rust-orange)
 ![GUI](https://img.shields.io/badge/GUI-egui%20%2F%20eframe-blue)
 ![Engine](https://img.shields.io/badge/Engine-image--rs-green)
@@ -17,7 +17,7 @@ Designed for quick edits without unnecessary complexity: open, paste from clipbo
 
 ## Features
 
-- ⚡ **Fast Startup & Native Performance**: A single native binary (about 13 MB) whose window appears in about 0.1 s, with no CPU use while idle. See [Performance](#performance).
+- ⚡ **Fast Startup & Native Performance**: A single native binary (about 17 MB) whose window appears in about 0.1 s, with no CPU use while idle. See [Performance](#performance).
 - 🖥️ **Fullscreen (`F11`)**: Shows just the image.
 - 📋 **Paste from Clipboard (`Ctrl+V`)**: Instant paste from screenshots (`PrintScreen`), browsers, or other apps directly into an editable canvas, ready to save.
 - 📐 **Smart Resize (`Ctrl+R`)**:
@@ -30,13 +30,15 @@ Designed for quick edits without unnecessary complexity: open, paste from clipbo
   - Flip horizontal (`H`) or vertical (`V`).
 - ⚡ **Lossless JPEG Transforms (`Shift+J`)**:
   - Rotate (90° CW, 180°, 90° CCW) and flip JPEG images directly in the DCT frequency domain without recompressing or losing quality.
-  - Automatic EXIF orientation reset, optional `.bak` backup, and overwrite or save-as support.
+  - Automatic EXIF orientation reset, optional `.bak` backup (existing backups are never replaced), a warning before edge pixels are affected, and overwrite or save-as support.
 - 📷 **HEIC / HEIF Photos**: Opens HEIC and HEIF images natively on macOS (via ImageIO) and on Linux when `heif-convert` from libheif is installed. Saving exports them to PNG, JPEG, WebP, GIF, BMP, or TIFF.
 - 💾 **Multi-Format Export**:
   - Save as PNG, JPEG, WebP, GIF, BMP, TIFF.
-  - Interactive quality slider for lossy JPEG compression.
+  - Interactive quality slider for lossy JPEG compression; the last quality is remembered.
+  - Transparent areas are filled with a background color of your choice when saving as JPEG.
+  - Color profiles are kept in PNG, JPEG, WebP and TIFF. Images saved as GIF, BMP or ICO are converted to sRGB.
 - ⏪ **Undo / Redo (`Ctrl+Z` / `Ctrl+Y`)**: Up to 3 steps of history.
-- 🛡️ **Safe Saving**: Files are replaced atomically, JPEG metadata (EXIF, ICC) is kept, and you are asked before unsaved changes are discarded.
+- 🛡️ **Safe Saving**: Files are replaced atomically, JPEG metadata is kept when saving as JPEG (without the embedded EXIF, XMP and Photoshop previews, which would still show the unedited picture), and you are asked before unsaved changes are discarded, another file is replaced, or an animation or multi-page file is reduced to one image.
 - ℹ️ **Image Information & EXIF (`I`)**: View image properties (dimensions, aspect ratio, color depth, memory footprint) and detailed camera EXIF tags.
 - 📁 **Folder Navigation**: Browse previous/next images in the same folder using arrow keys or `Space`/`Backspace`. For instant switching, turn on **View → Preload Adjacent Images** (off by default to save memory; stored as `preload=true` in `~/.config/imge/config` on Linux or `~/Library/Application Support/imge/config` on macOS). HEIC/HEIF files are not preloaded and are decoded when you open them.
 - 🖱️ **Drag and Drop**: Drag any image file from Dolphin, Nautilus, or your desktop directly into the window.
@@ -96,7 +98,7 @@ Private memory is what imge alone uses. PSS adds its proportional share of libra
 ## Building from Source
 
 ### Prerequisites
-- **Rust & Cargo** (1.89+):
+- **Rust & Cargo** (1.95+):
   ```bash
   # Available via rustup:
   rustup default stable

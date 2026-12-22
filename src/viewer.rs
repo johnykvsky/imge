@@ -9,6 +9,14 @@ pub struct ImageViewer {
     pub crop_requested: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CanvasStatus {
+    Ready,
+    Loading,
+    /// A dialog is open, so the mouse must not change anything.
+    Blocked,
+}
+
 impl Default for ImageViewer {
     fn default() -> Self {
         Self {
@@ -62,22 +70,32 @@ impl ImageViewer {
         texture_id: Option<egui::TextureId>,
         img_w: u32,
         img_h: u32,
+        status: CanvasStatus,
     ) {
-        let (rect, response) =
-            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let sense = if status == CanvasStatus::Blocked {
+            egui::Sense::hover()
+        } else {
+            egui::Sense::click_and_drag()
+        };
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), sense);
 
         // Background canvas fill
         ui.painter()
             .rect_filled(rect, 0.0, Color32::from_rgb(32, 33, 36));
 
         if texture_id.is_none() || img_w == 0 || img_h == 0 {
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
+            let text = if status == CanvasStatus::Loading {
+                "Loading...".to_string()
+            } else {
                 format!(
                     "No image loaded\nDrop an image file here or press {}+V to paste",
                     crate::actions::MOD_KEY_LABEL
-                ),
+                )
+            };
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
                 egui::FontId::proportional(16.0),
                 Color32::from_rgb(140, 145, 155),
             );
@@ -117,7 +135,9 @@ impl ImageViewer {
             self.pan += response.drag_delta();
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         } else if response.drag_started_by(egui::PointerButton::Primary) {
-            if let Some(pos) = response.interact_pointer_pos() {
+            // The drag is only recognised after some movement; start where it was pressed.
+            let pressed = ui.input(|i| i.pointer.press_origin());
+            if let Some(pos) = pressed.or(response.interact_pointer_pos()) {
                 self.is_selecting = true;
                 self.select_start = Some(pos);
             }

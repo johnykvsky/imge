@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod app;
 pub mod atomic_file;
+pub mod color;
 pub mod dialogs;
 pub mod heic;
 pub mod image_engine;

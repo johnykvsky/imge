@@ -9,7 +9,7 @@ use crate::image_engine::{LoadedImage, decode_file, file_stamp};
 /// Larger images are not cached, to keep memory use in check (about 160 MB as RGBA).
 const MAX_CACHED_PIXELS: u64 = 40_000_000;
 
-enum Entry {
+pub enum Entry {
     Pending(JoinHandle<Option<LoadedImage>>),
     Ready(LoadedImage),
 }
@@ -17,6 +17,18 @@ enum Entry {
 #[derive(Default)]
 pub struct Prefetcher {
     entries: HashMap<PathBuf, Entry>,
+}
+
+impl Entry {
+    /// Returns the image, waiting if it is still decoding. None if decoding failed or
+    /// the file at `path` has changed since.
+    pub fn resolve(self, path: &Path) -> Option<LoadedImage> {
+        let loaded = match self {
+            Entry::Pending(handle) => handle.join().ok().flatten()?,
+            Entry::Ready(loaded) => loaded,
+        };
+        (loaded.stamp == file_stamp(path)).then_some(loaded)
+    }
 }
 
 fn small_enough(w: u32, h: u32) -> bool {
@@ -53,14 +65,9 @@ impl Prefetcher {
         }
     }
 
-    /// Removes and returns the image for `path`, waiting if it is still decoding.
-    /// Returns None if it was never requested or the file has changed since.
-    pub fn take(&mut self, path: &Path) -> Option<LoadedImage> {
-        let loaded = match self.entries.remove(path)? {
-            Entry::Pending(handle) => handle.join().ok().flatten()?,
-            Entry::Ready(loaded) => loaded,
-        };
-        (loaded.stamp == file_stamp(path)).then_some(loaded)
+    /// Removes and returns the entry for `path`, if it was requested.
+    pub fn take(&mut self, path: &Path) -> Option<Entry> {
+        self.entries.remove(path)
     }
 
     /// Drops everything except the given paths.
@@ -78,16 +85,17 @@ mod tests {
         let path = std::env::temp_dir().join(format!("imge_prefetch_{}.png", std::process::id()));
         image::RgbaImage::new(8, 4).save(&path).unwrap();
         let mut cache = Prefetcher::default();
+        let take = |cache: &mut Prefetcher| cache.take(&path)?.resolve(&path);
 
         cache.request(&path);
-        assert_eq!(cache.take(&path).unwrap().image.width(), 8);
-        assert!(cache.take(&path).is_none());
+        assert_eq!(take(&mut cache).unwrap().image.width(), 8);
+        assert!(take(&mut cache).is_none());
 
         cache.request(&path);
-        let loaded = cache.take(&path).unwrap();
+        let loaded = take(&mut cache).unwrap();
         cache.insert(path.clone(), loaded);
         image::RgbaImage::new(300, 200).save(&path).unwrap();
-        assert!(cache.take(&path).is_none(), "stale entry must be rejected");
+        assert!(take(&mut cache).is_none(), "stale entry must be rejected");
         std::fs::remove_file(path).unwrap();
     }
 }

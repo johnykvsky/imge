@@ -24,7 +24,8 @@ fn main() {
     #[cfg(target_os = "linux")]
     let startup_id = imge::startup_notify::take_startup_id();
 
-    let args: Vec<String> = std::env::args().collect();
+    // File names are not necessarily valid UTF-8, which `args()` would panic on.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if args
         .iter()
         .any(|arg| arg == "--version" || arg == "-v" || arg == "-V")
@@ -47,8 +48,8 @@ fn main() {
     let initial_path = args
         .iter()
         .skip(1)
-        .find(|arg| !arg.starts_with('-'))
-        .map(|arg| parse_image_path(arg));
+        .find(|arg| !arg.as_encoded_bytes().starts_with(b"-"))
+        .map(parse_image_path);
 
     let do_profile = std::env::var("IMGE_PROFILE").is_ok();
 
@@ -96,13 +97,10 @@ fn main() {
                 let raw_handle = cc.window_handle().ok().map(|h| h.as_raw());
                 imge::startup_notify::complete_startup(raw_handle, startup_id.as_deref());
             }
-            #[cfg(not(target_os = "linux"))]
-            let _ = &cc;
-
             #[cfg(target_os = "macos")]
             imge::macos_open::set_context(cc.egui_ctx.clone());
 
-            let app = ImgeApp::new(initial_path);
+            let app = ImgeApp::new(initial_path, &cc.egui_ctx);
             if do_profile {
                 eprintln!(
                     "[profile] ImgeApp::new finished: {:.2} ms",

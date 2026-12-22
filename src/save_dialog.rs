@@ -219,90 +219,95 @@ pub fn fallback_rfd_save_file(
     dialog.save_file()
 }
 
+/// Extensions that name an image format. Anything else after a dot, as in
+/// `my.holiday`, is part of the name.
+const IMAGE_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "tiff", "tif", "ico", "heic",
+    "heif", "avif",
+];
+
+/// Makes the extension of `path` match the selected format.
 pub fn resolve_save_path(
-    mut path: PathBuf,
+    path: PathBuf,
     selected_filter_label: Option<&str>,
     fallback_ext: Option<&str>,
 ) -> PathBuf {
+    let current_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .filter(|ext| IMAGE_EXTS.contains(&ext.as_str()));
     let filter =
         selected_filter_label.and_then(|label| SAVE_FILTERS.iter().find(|f| f.label == label));
 
-    if let Some(filter) = filter {
-        let current_ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_lowercase());
-
-        match current_ext {
-            Some(ext) => {
-                if !filter.extensions.contains(&ext.as_str()) {
-                    path.set_extension(filter.primary_ext);
-                }
-            }
-            None => {
-                path.set_extension(filter.primary_ext);
-            }
+    match (current_ext, filter) {
+        (Some(ext), Some(filter)) if !filter.extensions.contains(&ext.as_str()) => {
+            path.with_extension(filter.primary_ext)
         }
-    } else {
-        if path.extension().is_none() {
-            let ext = fallback_ext.unwrap_or("png");
-            path.set_extension(ext);
+        (Some(_), _) => path,
+        (None, filter) => {
+            let ext = filter.map(|f| f.primary_ext).or(fallback_ext);
+            let mut name = path.into_os_string();
+            name.push(".");
+            name.push(ext.unwrap_or("png"));
+            PathBuf::from(name)
         }
     }
-
-    path
 }
 
-#[cfg(target_os = "linux")]
+/// Where the user wants to save.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaveTarget {
+    pub path: PathBuf,
+    /// False if the path differs from the one picked in the dialog, which therefore
+    /// has not asked about overwriting it.
+    pub confirmed: bool,
+}
+
+impl SaveTarget {
+    fn new(picked: PathBuf, filter_label: Option<&str>, fallback_ext: Option<&str>) -> Self {
+        let path = resolve_save_path(picked.clone(), filter_label, fallback_ext);
+        Self {
+            confirmed: path == picked,
+            path,
+        }
+    }
+}
+
+/// Shows the save dialog and waits for it. On Linux this may run on any thread; macOS
+/// requires the main one.
 pub fn prompt_save_file(
     title: &str,
     suggested_name: &str,
     starting_directory: Option<&Path>,
     current_file_ext: Option<&str>,
-) -> Option<PathBuf> {
+) -> Option<SaveTarget> {
     let default_filter_idx = get_default_filter_index(current_file_ext);
+    // Only fall back to an extension we can write.
+    let fallback_ext = current_file_ext.filter(|ext| {
+        !["heic", "heif"]
+            .iter()
+            .any(|heic| ext.eq_ignore_ascii_case(heic))
+    });
 
-    match portal_save_file(
+    #[cfg(target_os = "linux")]
+    if let Ok(selection) = portal_save_file(
         title,
         suggested_name,
         starting_directory,
         default_filter_idx,
     ) {
-        Ok(Some((path, selected_filter))) => Some(resolve_save_path(
-            path,
-            selected_filter.as_deref(),
-            current_file_ext,
-        )),
-        Ok(None) => None,
-        Err(_) => {
-            let path = fallback_rfd_save_file(
-                title,
-                suggested_name,
-                starting_directory,
-                default_filter_idx,
-            )?;
-            Some(resolve_save_path(path, None, current_file_ext))
-        }
+        return selection
+            .map(|(path, filter)| SaveTarget::new(path, filter.as_deref(), fallback_ext));
     }
-}
 
-/// macOS and other platforms without an XDG desktop portal use the native
-/// file dialog directly.
-#[cfg(not(target_os = "linux"))]
-pub fn prompt_save_file(
-    title: &str,
-    suggested_name: &str,
-    starting_directory: Option<&Path>,
-    current_file_ext: Option<&str>,
-) -> Option<PathBuf> {
-    let default_filter_idx = get_default_filter_index(current_file_ext);
     let path = fallback_rfd_save_file(
         title,
         suggested_name,
         starting_directory,
         default_filter_idx,
     )?;
-    Some(resolve_save_path(path, None, current_file_ext))
+    Some(SaveTarget::new(path, None, fallback_ext))
 }
 
 #[cfg(test)]
@@ -350,6 +355,29 @@ mod tests {
         let p = PathBuf::from("/path/to/photo.webp");
         let resolved = resolve_save_path(p, Some("JPEG Image (*.jpg, *.jpeg)"), Some("webp"));
         assert_eq!(resolved, PathBuf::from("/path/to/photo.jpg"));
+    }
+
+    #[test]
+    fn test_unknown_extension_is_part_of_the_name() {
+        let png = Some("PNG Image (*.png)");
+        let resolve = |name: &str, filter| resolve_save_path(name.into(), filter, None);
+        assert_eq!(
+            resolve("/x/my.holiday", png),
+            PathBuf::from("/x/my.holiday.png")
+        );
+        assert_eq!(
+            resolve("/x/trip.2024", None),
+            PathBuf::from("/x/trip.2024.png")
+        );
+        assert_eq!(resolve("/x/a.JPG", None), PathBuf::from("/x/a.JPG"));
+    }
+
+    #[test]
+    fn test_changed_path_is_not_confirmed() {
+        let jpeg = Some("JPEG Image (*.jpg, *.jpeg)");
+        assert!(SaveTarget::new("/x/a.jpg".into(), jpeg, None).confirmed);
+        assert!(!SaveTarget::new("/x/a.webp".into(), jpeg, None).confirmed);
+        assert!(!SaveTarget::new("/x/a".into(), None, None).confirmed);
     }
 
     #[test]
