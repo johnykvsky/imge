@@ -38,7 +38,7 @@ objc2-foundation = { version = "0.3", features = ["NSAppleEventDescriptor", "NSA
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# No `panic = "abort"`: a crash while decoding a broken file must not take unsaved edits along.
 strip = true
 
 [[bin]]

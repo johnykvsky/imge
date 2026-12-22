@@ -40,8 +40,10 @@ const MAX_QUEUED_ACTIONS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JobKind {
-    /// Reads or computes something; safe to abandon.
+    /// Reads something; safe to abandon.
     Read,
+    /// Computes a new version of the current image, which counts as an unsaved change.
+    Edit,
     /// Writes a file; quitting has to wait.
     Write,
     /// Waits for the user in a system file dialog.
@@ -125,6 +127,8 @@ pub struct ImgeApp {
     queue: VecDeque<Action>,
     /// Runs once the image is saved; dropped if saving is cancelled or fails.
     after_save: Option<Action>,
+    /// Save as soon as the running edit is finished.
+    save_after_edit: bool,
     /// We put an image on the clipboard, which X11 clipboards lose if we just exit.
     owns_clipboard: bool,
     quitting: bool,
@@ -163,6 +167,7 @@ impl ImgeApp {
             job: None,
             queue: VecDeque::new(),
             after_save: None,
+            save_after_edit: false,
             owns_clipboard: false,
             quitting: false,
             texture: None,
@@ -241,6 +246,9 @@ impl ImgeApp {
                 }
                 Err(TryRecvError::Empty) => return,
             }
+            if std::mem::take(&mut self.save_after_edit) {
+                self.save_current();
+            }
             ctx.request_repaint();
         }
         while self.job.is_none() && !self.modal_open() {
@@ -305,6 +313,7 @@ impl ImgeApp {
     fn fail(&mut self, message: String) {
         self.status_message = message;
         self.after_save = None;
+        self.save_after_edit = false;
         self.queue.retain(|action| *action == Action::Quit);
     }
 
@@ -670,7 +679,7 @@ impl ImgeApp {
 
     /// Decides whether an action can run while a job is active, queueing it if it can wait.
     fn allowed_during_job(&mut self, action: &Action) -> bool {
-        let Some(job) = &self.job else {
+        let Some(job) = &mut self.job else {
             return true;
         };
         match action {
@@ -684,7 +693,8 @@ impl ImgeApp {
             _ => {}
         }
         if job.kind == JobKind::Dialog {
-            self.status_message = "Close the file dialog first".to_string();
+            // The status bar shows the label for as long as the dialog is open.
+            job.label = "Close the file dialog first".to_string();
             return false;
         }
         // A held arrow key must not pile up images to load.
@@ -694,6 +704,14 @@ impl ImgeApp {
             self.queue.push_back(action.clone());
         }
         false
+    }
+
+    fn job_is(&self, kind: JobKind) -> bool {
+        self.job.as_ref().is_some_and(|job| job.kind == kind)
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        self.engine.is_modified || self.job_is(JobKind::Edit)
     }
 
     /// Runs an action, first asking for confirmation if it would lose unsaved changes.
@@ -709,8 +727,10 @@ impl ImgeApp {
         if self.modal_open() || !self.allowed_during_job(&action) {
             return;
         }
-        self.after_save = None;
-        if self.engine.is_modified && action.discards_image() {
+        if self.job.is_none() {
+            self.after_save = None;
+        }
+        if self.has_unsaved_changes() && action.discards_image() {
             self.discard_modal.open(action);
             ctx.request_repaint();
         } else {
@@ -790,8 +810,7 @@ impl ImgeApp {
         if self.quitting || !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        let writing = self.job.as_ref().is_some_and(|j| j.kind == JobKind::Write);
-        if self.engine.is_modified || writing {
+        if self.has_unsaved_changes() || self.job_is(JobKind::Write) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             // The question must be visible, and replaces any other dialog.
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -835,6 +854,7 @@ impl ImgeApp {
         self.lossless_modal.is_open = false;
         self.save_question.close();
         self.after_save = None;
+        self.save_after_edit = false;
     }
 
     /// Draws the open dialog and applies whatever it was confirmed with. Only one is
@@ -846,7 +866,11 @@ impl ImgeApp {
                 Some(DiscardAnswer::Discard(action)) => self.run(action, ctx),
                 Some(DiscardAnswer::SaveFirst(action)) => {
                     self.after_save = Some(action);
-                    self.save_current();
+                    if self.job_is(JobKind::Edit) {
+                        self.save_after_edit = true;
+                    } else {
+                        self.save_current();
+                    }
                 }
                 None => {}
             }
@@ -880,7 +904,7 @@ impl ImgeApp {
             if let Some((w, h, filter)) = self.resize_modal.should_apply.take()
                 && let Some(job) = self.engine.resize_job(w, h, filter)
             {
-                self.start_job(JobKind::Read, "Resizing...", move || {
+                self.start_job(JobKind::Edit, "Resizing...", move || {
                     JobResult::Resized(job.run())
                 });
             }
@@ -1335,7 +1359,7 @@ impl eframe::App for ImgeApp {
         }
         let status = if self.modal_open() {
             CanvasStatus::Blocked
-        } else if self.job.as_ref().is_some_and(|j| j.kind == JobKind::Read) {
+        } else if self.job_is(JobKind::Read) {
             CanvasStatus::Loading
         } else {
             CanvasStatus::Ready
@@ -1617,6 +1641,67 @@ mod tests {
         assert!(app.lossless_modal.is_open);
         assert!(app.lossless_modal.trim_partial_mcu);
         assert_eq!(std::fs::read(&a).unwrap(), before);
+    }
+
+    #[test]
+    fn quitting_during_a_resize_saves_the_resized_image() {
+        let dir = TempDir::new("quit_resize");
+        let a = dir.image("a.png", 10);
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+        app.owns_clipboard = true; // makes quitting close the window, not end the process
+        app.start_job(JobKind::Edit, "Resizing...", || {
+            std::thread::sleep(Duration::from_millis(150));
+            JobResult::Resized(Ok(DynamicImage::new_rgb8(4, 2)))
+        });
+        app.perform(Action::Quit, &ctx);
+        assert!(app.discard_modal.is_open(), "the resize is not saved yet");
+        assert!(app.job.is_some());
+        press(&mut app, &ctx, egui::Key::Enter);
+        assert_eq!(image::image_dimensions(&a).unwrap(), (4, 2));
+        assert!(app.quitting);
+    }
+
+    #[test]
+    fn zooming_while_saving_keeps_the_pending_action() {
+        let (mut app, ctx) = app();
+        app.start_job(JobKind::Write, "Saving...", || {
+            std::thread::sleep(Duration::from_millis(100));
+            JobResult::Failed(String::new())
+        });
+        app.after_save = Some(Action::Next);
+        app.perform(Action::ZoomIn, &ctx);
+        assert_eq!(app.after_save, Some(Action::Next));
+        settle(&mut app, &ctx);
+        assert_eq!(app.after_save, None);
+    }
+
+    #[test]
+    fn crashed_job_is_reported() {
+        let (mut app, ctx) = app();
+        app.start_job(JobKind::Read, "Working...", || {
+            panic!("expected in this test")
+        });
+        settle(&mut app, &ctx);
+        assert_eq!(app.status_message, "Error: operation failed");
+    }
+
+    #[test]
+    fn open_file_dialog_is_mentioned_only_while_open() {
+        let (mut app, ctx) = app();
+        app.start_job(JobKind::Dialog, "Choosing a file...", || {
+            std::thread::sleep(Duration::from_millis(100));
+            JobResult::OpenPicked(None)
+        });
+        let before = app.status_message.clone();
+        app.perform(Action::Paste, &ctx);
+        assert_eq!(
+            app.job.as_ref().unwrap().label,
+            "Close the file dialog first"
+        );
+        settle(&mut app, &ctx);
+        assert_eq!(app.status_message, before);
     }
 
     #[test]

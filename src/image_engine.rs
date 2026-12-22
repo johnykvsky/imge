@@ -18,6 +18,9 @@ const MAX_HISTORY: usize = 3;
 /// Largest image a resize may produce, about 1 GB as RGBA.
 pub const MAX_RESIZE_PIXELS: u64 = 250_000_000;
 
+/// Largest decoded image to open, in bytes. A tiny broken file can claim any size.
+const MAX_DECODED_BYTES: u64 = 2 << 30;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ResizeFilter {
     Lanczos3,
@@ -118,12 +121,10 @@ pub struct LoadedImage {
 
 /// True if saving over this file would drop animation frames, pages or icon sizes.
 fn has_multiple_frames(data: &[u8], format: ImageFormat) -> bool {
-    use image::AnimationDecoder;
-    use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
+    use image::codecs::{png::PngDecoder, webp::WebPDecoder};
 
     match format {
-        ImageFormat::Gif => GifDecoder::new(Cursor::new(data))
-            .is_ok_and(|d| d.into_frames().take(2).filter(|f| f.is_ok()).count() > 1),
+        ImageFormat::Gif => gif_has_second_frame(data).unwrap_or(false),
         ImageFormat::Png => {
             PngDecoder::new(Cursor::new(data)).is_ok_and(|d| d.is_apng().unwrap_or(false))
         }
@@ -131,6 +132,39 @@ fn has_multiple_frames(data: &[u8], format: ImageFormat) -> bool {
         ImageFormat::Tiff => tiff_has_second_page(data).unwrap_or(false),
         ImageFormat::Ico => data.get(4..6).is_some_and(|n| n[0] > 1 || n[1] > 0),
         _ => false,
+    }
+}
+
+/// Walks the blocks of a GIF without decoding pixels, whose claimed size may be absurd.
+fn gif_has_second_frame(data: &[u8]) -> Option<bool> {
+    let color_table = |flags: u8| match flags & 0x80 {
+        0 => 0,
+        _ => 3 << ((flags & 7) + 1),
+    };
+    let mut pos = 13 + color_table(*data.get(10)?);
+    let mut frames = 0;
+    loop {
+        match *data.get(pos)? {
+            // Extension: a label, then sub-blocks.
+            0x21 => pos += 2,
+            // Image: position and size, flags, color table, code size, then sub-blocks.
+            0x2C => {
+                frames += 1;
+                if frames > 1 {
+                    return Some(true);
+                }
+                pos += 11 + color_table(*data.get(pos + 9)?);
+            }
+            _ => return Some(false),
+        }
+        // Sub-blocks start with their length; an empty one ends the list.
+        loop {
+            let len = usize::from(*data.get(pos)?);
+            pos += 1 + len;
+            if len == 0 {
+                break;
+            }
+        }
     }
 }
 
@@ -186,6 +220,11 @@ pub fn decode_file(path: &Path) -> Result<LoadedImage, String> {
     let format = reader.format();
     let multi_frame = format.is_some_and(|format| has_multiple_frames(&data, format));
     let mut decoder = reader.into_decoder().map_err(|e| fail(&e))?;
+    // `into_decoder` does not limit the size of the image itself.
+    if decoder.total_bytes() > MAX_DECODED_BYTES {
+        let (w, h) = decoder.dimensions();
+        return Err(fail(&format!("{w} × {h} px is too large")));
+    }
     let icc_profile = if format == Some(ImageFormat::Tiff) {
         // With the limits set by ImageReader, the TIFF decoder never finds the profile.
         image::codecs::tiff::TiffDecoder::new(Cursor::new(&data))
@@ -1399,6 +1438,27 @@ mod tests {
         assert_eq!(flatten(&half, [0; 3]).get_pixel(0, 0).0, [100, 0, 0]);
         let opaque = RgbaImage::from_pixel(1, 1, Rgba([9, 8, 7, 255])).into();
         assert_eq!(flatten(&opaque, [255; 3]).get_pixel(0, 0).0, [9, 8, 7]);
+    }
+
+    #[test]
+    fn test_gif_with_absurd_size_is_refused() {
+        // Claims 65535 × 65535 pixels, which would take 17 GB to decode.
+        let mut gif = b"GIF89a\xff\xff\xff\xff\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        let frame = b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0";
+        gif.extend_from_slice(frame);
+        assert_eq!(gif_has_second_frame(&gif), None, "truncated");
+        gif.push(0x3b);
+        assert_eq!(gif_has_second_frame(&gif), Some(false));
+
+        let path = std::env::temp_dir().join(format!("imge_huge_{}.gif", std::process::id()));
+        std::fs::write(&path, &gif).unwrap();
+        assert!(decode_file(&path).is_err_and(|e| e.contains("too large")));
+        std::fs::remove_file(path).unwrap();
+
+        gif.pop();
+        gif.extend_from_slice(b"\x21\xf9\x04\0\0\0\0\0");
+        gif.extend_from_slice(frame);
+        assert_eq!(gif_has_second_frame(&gif), Some(true));
     }
 
     #[test]
