@@ -41,7 +41,7 @@ Designed for quick edits without unnecessary complexity: open, paste from clipbo
 - 🛡️ **Safe Saving**: Files are replaced atomically, JPEG metadata is kept when saving as JPEG (without the embedded EXIF, XMP and Photoshop previews, which would still show the unedited picture), and you are asked before unsaved changes are discarded, another file is replaced, or an animation or multi-page file is reduced to one image.
 - ℹ️ **Image Information & EXIF (`I`)**: View image properties (dimensions, aspect ratio, color depth, memory footprint) and detailed camera EXIF tags.
 - 📁 **Folder Navigation**: Browse previous/next images in the same folder using arrow keys or `Space`/`Backspace`. For instant switching, turn on **View → Preload Adjacent Images** (off by default to save memory; stored as `preload=true` in `~/.config/imge/config` on Linux or `~/Library/Application Support/imge/config` on macOS). HEIC/HEIF files are not preloaded and are decoded when you open them.
-- 🖱️ **Drag and Drop**: Drag any image file from Dolphin, Nautilus, or your desktop directly into the window.
+- 🖱️ **Drag and Drop**: Drag any image file from Dolphin, Nautilus, or your desktop directly into the window. Not available in native Wayland sessions; there, start the app through XWayland with `env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET imge`.
 
 ---
 
