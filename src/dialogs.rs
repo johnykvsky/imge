@@ -14,6 +14,67 @@ fn display_name(path: &Path) -> String {
         .into_owned()
 }
 
+/// Whether Enter was pressed for the default button of a dialog. While another button
+/// has the keyboard focus, Enter belongs to that one, and egui reports it as a click.
+fn default_pressed(ctx: &egui::Context) -> bool {
+    if !ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+        return false;
+    }
+    // Number fields accept clicks too, but Enter there still confirms the dialog.
+    let button_focused = !ctx.text_edit_focused()
+        && ctx
+            .memory(|m| m.focused())
+            .and_then(|id| ctx.read_response(id))
+            .is_some_and(|response| response.sense.senses_click());
+    !button_focused
+}
+
+/// Whether Escape was pressed for the dialog. An open dropdown or color picker takes it
+/// first, and egui closes that one.
+fn cancel_pressed(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx)
+}
+
+/// Where the button is remembered that a dialog focused by itself when it opened.
+fn auto_focus_id() -> egui::Id {
+    egui::Id::unique("dialog_auto_focus")
+}
+
+/// Whether the focus is still where the dialog put it, not moved there by the user.
+fn is_auto_focused(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|d| d.get_temp::<egui::Id>(auto_focus_id())) == Some(id)
+}
+
+/// Gives a dialog that has just opened its initial focus. A new window is laid out
+/// invisibly first, and cannot take the focus until it is shown.
+fn focus_default(ui: &egui::Ui, button: &egui::Response, pending: &mut bool) {
+    if ui.is_enabled() && std::mem::take(pending) {
+        button.request_focus();
+        ui.data_mut(|d| d.insert_temp(auto_focus_id(), button.id));
+    }
+}
+
+/// Like `focus_default`, for the number field that is added next. Asking before the field
+/// is drawn makes it select its text, so that typing replaces the number.
+fn focus_next_field(ui: &egui::Ui, pending: &mut bool) {
+    if ui.is_enabled() && std::mem::take(pending) {
+        let id = ui.next_auto_id();
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+}
+
+/// Space shows the next image, but also presses the focused button. Pressing it again just
+/// as a dialog opens must not confirm that dialog, so it only works on buttons that the
+/// user has moved to. Call this before showing a dialog.
+pub fn ignore_stray_space(ctx: &egui::Context) {
+    match ctx.memory(|m| m.focused()) {
+        Some(id) if is_auto_focused(ctx, id) => {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+        }
+        _ => ctx.data_mut(|d| d.remove::<egui::Id>(auto_focus_id())),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ResizeMode {
     Pixels,
@@ -31,6 +92,8 @@ pub struct ResizeModal {
     pub orig_height: u32,
     pub filter: ResizeFilter,
     pub should_apply: Option<(u32, u32, ResizeFilter)>,
+    /// The dialog has just opened and wants the keyboard focus.
+    focus_pending: bool,
 }
 
 impl Default for ResizeModal {
@@ -46,6 +109,7 @@ impl Default for ResizeModal {
             orig_height: 100,
             filter: ResizeFilter::Lanczos3,
             should_apply: None,
+            focus_pending: false,
         }
     }
 }
@@ -60,6 +124,7 @@ impl ResizeModal {
         self.percentage = 100.0;
         self.lock_aspect = true;
         self.mode = ResizeMode::Pixels;
+        self.focus_pending = true;
         self.should_apply = None;
     }
 
@@ -77,9 +142,9 @@ impl ResizeModal {
         let mut close_requested = false;
 
         // Escape cancels, Enter confirms
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if cancel_pressed(ctx) {
             close_requested = true;
-        } else if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && self.check_size().is_ok() {
+        } else if default_pressed(ctx) && self.check_size().is_ok() {
             self.should_apply = Some((self.width, self.height, self.filter));
             close_requested = true;
         }
@@ -114,6 +179,7 @@ impl ResizeModal {
 
                         ui.horizontal(|ui| {
                             ui.label("Width:");
+                            focus_next_field(ui, &mut self.focus_pending);
                             if ui
                                 .add(egui::DragValue::new(&mut w).range(1..=100000).suffix(" px"))
                                 .changed()
@@ -233,13 +299,13 @@ impl ResizeModal {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(size.is_ok(), egui::Button::new("OK"))
+                        .add_enabled(size.is_ok(), egui::Button::new("OK (Enter)"))
                         .clicked()
                     {
                         self.should_apply = Some((self.width, self.height, self.filter));
                         close_requested = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button("Cancel (Esc)").clicked() {
                         close_requested = true;
                     }
                 });
@@ -259,6 +325,8 @@ pub struct QualityModal {
     /// Offer a background color, since JPEG cannot store transparency.
     pub has_transparency: bool,
     pub should_apply: Option<(PathBuf, JpegOptions)>,
+    /// The dialog has just opened and wants the keyboard focus.
+    focus_pending: bool,
 }
 
 impl QualityModal {
@@ -269,6 +337,7 @@ impl QualityModal {
             ..Default::default()
         };
         self.has_transparency = has_transparency;
+        self.focus_pending = true;
         self.is_open = true;
         self.should_apply = None;
     }
@@ -281,8 +350,8 @@ impl QualityModal {
         let mut is_open = self.is_open;
 
         // Escape cancels, Enter saves
-        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let mut save = !cancel && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut cancel = cancel_pressed(ctx);
+        let mut save = !cancel && default_pressed(ctx);
 
         egui::Window::new("Export Options")
             .open(&mut is_open)
@@ -293,7 +362,17 @@ impl QualityModal {
                 ui.label(format!("Saving {}", display_name(&self.path)));
                 ui.add_space(4.0);
                 ui.label("Select JPEG compression quality:");
-                ui.add(egui::Slider::new(&mut self.options.quality, 1..=100).suffix("%"));
+                ui.horizontal(|ui| {
+                    let quality = &mut self.options.quality;
+                    ui.add(egui::Slider::new(quality, 1..=100).show_value(false));
+                    focus_next_field(ui, &mut self.focus_pending);
+                    ui.add(
+                        egui::DragValue::new(quality)
+                            .range(1..=100)
+                            .speed(1.0)
+                            .suffix("%"),
+                    );
+                });
                 ui.label("Higher quality produces larger file sizes.");
 
                 if self.has_transparency {
@@ -312,8 +391,8 @@ impl QualityModal {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    save |= ui.button("Save").clicked();
-                    cancel |= ui.button("Cancel").clicked();
+                    save |= ui.button("Save (Enter)").clicked();
+                    cancel |= ui.button("Cancel (Esc)").clicked();
                 });
             });
 
@@ -341,11 +420,14 @@ pub enum SaveAnswer {
 #[derive(Default)]
 pub struct SaveQuestionModal {
     question: Option<SaveQuestion>,
+    /// The dialog has just opened and wants the keyboard focus.
+    focus_pending: bool,
 }
 
 impl SaveQuestionModal {
     pub fn open(&mut self, question: SaveQuestion) {
         self.question = Some(question);
+        self.focus_pending = true;
     }
 
     pub fn is_open(&self) -> bool {
@@ -376,8 +458,8 @@ impl SaveQuestionModal {
         };
 
         // Escape cancels. Enter picks the choice that loses nothing.
-        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let mut save_as = !cancel && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut cancel = cancel_pressed(ctx);
+        let mut save_as = !cancel && default_pressed(ctx);
         let mut confirmed = false;
         let mut is_open = true;
 
@@ -390,7 +472,9 @@ impl SaveQuestionModal {
                 ui.label(text);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    save_as |= ui.button("Save As... (Enter)").clicked();
+                    let default = ui.button("Save As... (Enter)");
+                    focus_default(ui, &default, &mut self.focus_pending);
+                    save_as |= default.clicked();
                     confirmed |= ui.button(yes).clicked();
                     cancel |= ui.button("Cancel (Esc)").clicked();
                 });
@@ -414,6 +498,8 @@ impl SaveQuestionModal {
 #[derive(Default)]
 pub struct DiscardModal {
     pending: Option<Action>,
+    /// The dialog has just opened and wants the keyboard focus.
+    focus_pending: bool,
 }
 
 /// What to do with unsaved changes before running the pending action.
@@ -425,6 +511,7 @@ pub enum DiscardAnswer {
 impl DiscardModal {
     pub fn open(&mut self, action: Action) {
         self.pending = Some(action);
+        self.focus_pending = true;
     }
 
     pub fn is_open(&self) -> bool {
@@ -436,8 +523,8 @@ impl DiscardModal {
         self.pending.as_ref()?;
 
         // Escape cancels, Enter saves
-        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let mut save = !cancel && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut cancel = cancel_pressed(ctx);
+        let mut save = !cancel && default_pressed(ctx);
         let mut discard = false;
         let mut is_open = true;
 
@@ -450,7 +537,18 @@ impl DiscardModal {
                 ui.label("The current image has unsaved changes.");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    save |= ui.button("Save (Enter)").clicked();
+                    let default = ui.button("Save (Enter)");
+                    focus_default(ui, &default, &mut self.focus_pending);
+                    if is_auto_focused(ctx, default.id) {
+                        // The arrows browse images. Holding one down while this opens must
+                        // not move the focus on to Discard.
+                        let filter = egui::EventFilter {
+                            horizontal_arrows: true,
+                            ..Default::default()
+                        };
+                        ui.memory_mut(|m| m.set_focus_lock_filter(default.id, filter));
+                    }
+                    save |= default.clicked();
                     discard |= ui.button("Discard").clicked();
                     cancel |= ui.button("Cancel (Esc)").clicked();
                 });
@@ -473,11 +571,17 @@ impl DiscardModal {
 pub struct ImageInfoModal {
     pub is_open: bool,
     pub metadata: Option<crate::image_engine::ImageMetadata>,
+    /// How far the EXIF list is scrolled down.
+    #[cfg(test)]
+    pub exif_scroll: f32,
+    /// The dialog has just opened and wants the keyboard focus.
+    focus_pending: bool,
 }
 
 impl ImageInfoModal {
     pub fn open(&mut self, meta: Option<crate::image_engine::ImageMetadata>) {
         self.metadata = meta;
+        self.focus_pending = true;
         self.is_open = true;
     }
 
@@ -489,7 +593,7 @@ impl ImageInfoModal {
         let mut is_open = self.is_open;
         let mut close_requested = false;
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) {
+        if cancel_pressed(ctx) || default_pressed(ctx) {
             close_requested = true;
         }
 
@@ -559,9 +663,20 @@ impl ImageInfoModal {
                     if meta.exif_tags.is_empty() {
                         ui.label("No EXIF metadata found in this image.");
                     } else {
-                        egui::ScrollArea::vertical()
+                        let _list = egui::ScrollArea::vertical()
                             .max_height(160.0)
                             .show(ui, |ui| {
+                                let scroll = ui.input(|i| {
+                                    let presses = |key| i.num_presses(key) as f32;
+                                    40.0 * (presses(egui::Key::ArrowUp)
+                                        - presses(egui::Key::ArrowDown))
+                                        + 140.0
+                                            * (presses(egui::Key::PageUp)
+                                                - presses(egui::Key::PageDown))
+                                });
+                                if scroll != 0.0 {
+                                    ui.scroll_with_delta(egui::vec2(0.0, scroll));
+                                }
                                 egui::Grid::new("exif_info_grid")
                                     .striped(true)
                                     .num_columns(2)
@@ -574,6 +689,10 @@ impl ImageInfoModal {
                                         }
                                     });
                             });
+                        #[cfg(test)]
+                        {
+                            self.exif_scroll = _list.state.clamped_offset().y;
+                        }
                     }
                 } else {
                     ui.label("No image loaded.");
@@ -581,7 +700,15 @@ impl ImageInfoModal {
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("OK").clicked() {
+                    let default = ui.button("OK (Enter)");
+                    focus_default(ui, &default, &mut self.focus_pending);
+                    // Up and down scroll the EXIF list instead of moving the focus.
+                    let filter = egui::EventFilter {
+                        vertical_arrows: true,
+                        ..Default::default()
+                    };
+                    ui.memory_mut(|m| m.set_focus_lock_filter(default.id, filter));
+                    if default.clicked() {
                         close_requested = true;
                     }
                 });
@@ -610,6 +737,8 @@ pub struct LosslessJpegModal {
     /// Set when the user wants to choose an output file.
     pub pick_output: bool,
     pub should_apply: Option<LosslessJpegConfig>,
+    /// The dialog has just opened and wants the keyboard focus.
+    focus_pending: bool,
 }
 
 impl Default for LosslessJpegModal {
@@ -629,6 +758,7 @@ impl Default for LosslessJpegModal {
             edge_warning: false,
             pick_output: false,
             should_apply: None,
+            focus_pending: false,
         }
     }
 }
@@ -641,6 +771,7 @@ impl LosslessJpegModal {
         self.file_path = file_path;
         self.should_apply = None;
         self.pick_output = false;
+        self.focus_pending = true;
         self.edge_warning = false;
         self.trim_partial_mcu = false;
         // The previous copy belongs to another image; reusing it would replace it.
@@ -673,9 +804,10 @@ impl LosslessJpegModal {
         let mut is_open = self.is_open;
         let mut close_requested = false;
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if cancel_pressed(ctx) {
             close_requested = true;
         }
+        let confirm = !close_requested && default_pressed(ctx);
 
         egui::Window::new("JPG Lossless Operations (Shift+J)")
             .open(&mut is_open)
@@ -692,7 +824,9 @@ impl LosslessJpegModal {
                     ui.add_space(6.0);
                     ui.label("Save current image as JPEG to enable lossless DCT transformations.");
                     ui.add_space(12.0);
-                    if ui.button("Close").clicked() {
+                    let default = ui.button("Close (Enter)");
+                    focus_default(ui, &default, &mut self.focus_pending);
+                    if default.clicked() || confirm {
                         close_requested = true;
                     }
                     return;
@@ -754,7 +888,11 @@ impl LosslessJpegModal {
                             .custom_output_path
                             .as_deref()
                             .map_or("Select path...".to_string(), display_name);
-                        self.pick_output |= ui.button(format!("📁 {path_display}")).clicked();
+                        if ui.button(format!("📁 {path_display}")).clicked() {
+                            self.pick_output = true;
+                            // This dialog is hidden while the file is chosen.
+                            self.focus_pending = true;
+                        }
                     }
                 });
                 if self.save_to_new_file && self.output_exists {
@@ -764,10 +902,12 @@ impl LosslessJpegModal {
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     let can_apply = !self.save_to_new_file || self.custom_output_path.is_some();
-                    if ui
-                        .add_enabled(can_apply, egui::Button::new("✔ Apply Lossless Transform"))
-                        .clicked()
-                        || (can_apply && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+                    let default = ui.add_enabled(
+                        can_apply,
+                        egui::Button::new("✔ Apply Lossless Transform (Enter)"),
+                    );
+                    focus_default(ui, &default, &mut self.focus_pending);
+                    if default.clicked() || (can_apply && confirm)
                     {
                         self.should_apply = Some(LosslessJpegConfig {
                             op: self.op,
@@ -789,7 +929,7 @@ impl LosslessJpegModal {
                         close_requested = true;
                     }
 
-                    if ui.button("Cancel").clicked() {
+                    if ui.button("Cancel (Esc)").clicked() {
                         close_requested = true;
                     }
                 });

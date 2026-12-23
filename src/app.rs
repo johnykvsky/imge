@@ -860,6 +860,7 @@ impl ImgeApp {
     /// Draws the open dialog and applies whatever it was confirmed with. Only one is
     /// handled per frame, so a key press cannot also confirm the dialog that follows.
     fn show_modals(&mut self, ctx: &egui::Context) {
+        crate::dialogs::ignore_stray_space(ctx);
         let open_before = self.open_modals();
         if self.discard_modal.is_open() {
             match self.discard_modal.show(ctx) {
@@ -1440,20 +1441,36 @@ mod tests {
 
     /// Runs one frame of the dialogs with a key pressed.
     fn press(app: &mut ImgeApp, ctx: &egui::Context, key: egui::Key) {
-        let input = egui::RawInput {
-            events: vec![egui::Event::Key {
+        send(
+            app,
+            ctx,
+            egui::Event::Key {
                 key,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
                 modifiers: egui::Modifiers::NONE,
-            }],
+            },
+        );
+    }
+
+    fn send(app: &mut ImgeApp, ctx: &egui::Context, event: egui::Event) {
+        let input = egui::RawInput {
+            events: vec![event],
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| app.show_modals(&ui.ctx().clone()));
         // Nothing is painted here, and egui insists on that being deliberate.
         output.textures_delta.clear();
         settle(app, ctx);
+    }
+
+    /// Moves the keyboard focus on, and returns the position of the focused widget.
+    fn tab(app: &mut ImgeApp, ctx: &egui::Context) -> Option<egui::Pos2> {
+        press(app, ctx, egui::Key::Tab);
+        press(app, ctx, egui::Key::F1); // draws the new focus
+        let id = ctx.memory(|m| m.focused())?;
+        ctx.read_response(id).map(|response| response.rect.min)
     }
 
     #[test]
@@ -1641,6 +1658,203 @@ mod tests {
         assert!(app.lossless_modal.is_open);
         assert!(app.lossless_modal.trim_partial_mcu);
         assert_eq!(std::fs::read(&a).unwrap(), before);
+    }
+
+    #[test]
+    fn enter_closes_the_lossless_dialog_for_other_formats() {
+        let dir = TempDir::new("lossless_png");
+        let a = dir.image("a.png", 10);
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+        act(&mut app, &ctx, Action::LosslessDialog);
+        assert!(app.lossless_modal.is_open);
+        press(&mut app, &ctx, egui::Key::Enter);
+        assert!(!app.modal_open());
+    }
+
+    #[test]
+    fn enter_presses_the_focused_button() {
+        let dir = TempDir::new("focus");
+        let a = dir.image("a.jpg", 16);
+        let before = std::fs::read(&a).unwrap();
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+        act(&mut app, &ctx, Action::RotateCw);
+        act(&mut app, &ctx, Action::Quit);
+        assert!(app.discard_modal.is_open());
+        // Cancel is the rightmost button of the bottom row.
+        let mut positions = Vec::new();
+        for _ in 0..12 {
+            positions.extend(tab(&mut app, &ctx));
+        }
+        let cancel = positions
+            .into_iter()
+            .max_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).unwrap())
+            .unwrap();
+        assert!((0..12).any(|_| tab(&mut app, &ctx) == Some(cancel)));
+        press(&mut app, &ctx, egui::Key::Enter);
+        assert!(
+            !app.modal_open(),
+            "neither saving nor asking for the quality"
+        );
+        assert!(app.engine.is_modified);
+        assert!(!app.quitting);
+        assert_eq!(std::fs::read(&a).unwrap(), before);
+    }
+
+    #[test]
+    fn enter_in_a_number_field_confirms_the_resize() {
+        let dir = TempDir::new("field");
+        let a = dir.image("a.png", 10);
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+        app.resize_modal.open(10, 10);
+        app.resize_modal.width = 5;
+        assert!((0..20).any(|_| {
+            tab(&mut app, &ctx);
+            ctx.text_edit_focused()
+        }));
+        press(&mut app, &ctx, egui::Key::Enter);
+        assert!(!app.modal_open());
+        assert!(app.engine.is_modified);
+    }
+
+    /// Draws a dialog that has just opened, until it has settled.
+    fn draw(app: &mut ImgeApp, ctx: &egui::Context) {
+        for _ in 0..3 {
+            press(app, ctx, egui::Key::F1);
+        }
+    }
+
+    #[test]
+    fn dialogs_open_with_the_focus_set() {
+        let dir = TempDir::new("initial");
+        let a = dir.image("a.jpg", 16);
+        type Open = fn(&mut ImgeApp, PathBuf);
+        let opened: [(&str, bool, Open); 7] = [
+            ("resize", true, |app, _| app.resize_modal.open(16, 10)),
+            ("quality", true, |app, a| {
+                app.quality_modal.open(a, 90, true)
+            }),
+            ("question", false, |app, a| {
+                app.save_question.open(SaveQuestion::Overwrite(a));
+            }),
+            ("discard", false, |app, _| {
+                app.discard_modal.open(Action::Next)
+            }),
+            ("info", false, |app, _| {
+                app.info_modal.open(app.engine.get_metadata());
+            }),
+            ("lossless", false, |app, a| {
+                app.lossless_modal.open(true, false, Some(a));
+            }),
+            ("not a jpeg", false, |app, a| {
+                app.lossless_modal.open(false, false, Some(a));
+            }),
+        ];
+        for (name, is_field, open) in opened {
+            let (mut app, ctx) = app();
+            app.load_file(&a);
+            settle(&mut app, &ctx);
+            open(&mut app, a.clone());
+            draw(&mut app, &ctx);
+            assert!(ctx.memory(|m| m.focused()).is_some(), "{name}");
+            assert_eq!(ctx.text_edit_focused(), is_field, "{name}");
+            // Neither a stray Space nor Escape may confirm anything.
+            press(&mut app, &ctx, egui::Key::Space);
+            assert!(app.modal_open(), "{name}");
+            press(&mut app, &ctx, egui::Key::Escape);
+            assert!(!app.modal_open(), "{name}");
+        }
+    }
+
+    #[test]
+    fn typing_replaces_the_focused_number() {
+        let (mut app, ctx) = app();
+        app.resize_modal.open(160, 100);
+        draw(&mut app, &ctx);
+        send(&mut app, &ctx, egui::Event::Text("80".into()));
+        assert_eq!((app.resize_modal.width, app.resize_modal.height), (80, 50));
+
+        app.resize_modal.is_open = false;
+        app.quality_modal.open(PathBuf::from("a.jpg"), 90, false);
+        draw(&mut app, &ctx);
+        send(&mut app, &ctx, egui::Event::Text("75".into()));
+        assert_eq!(app.quality_modal.options.quality, 75);
+        press(&mut app, &ctx, egui::Key::ArrowDown);
+        assert_eq!(app.quality_modal.options.quality, 74);
+    }
+
+    #[test]
+    fn browsing_keys_do_not_answer_the_unsaved_changes_dialog() {
+        let (mut app, ctx) = app();
+        app.discard_modal.open(Action::Next);
+        draw(&mut app, &ctx);
+        let focused = ctx.memory(|m| m.focused());
+        for _ in 0..3 {
+            press(&mut app, &ctx, egui::Key::ArrowRight);
+            press(&mut app, &ctx, egui::Key::Space);
+        }
+        assert!(app.discard_modal.is_open());
+        assert_eq!(ctx.memory(|m| m.focused()), focused);
+        // Space still works on a button the user has moved to: here Discard.
+        tab(&mut app, &ctx);
+        press(&mut app, &ctx, egui::Key::Space);
+        assert!(!app.discard_modal.is_open());
+    }
+
+    #[test]
+    fn escape_closes_an_open_dropdown_first() {
+        let (mut app, ctx) = app();
+        app.resize_modal.open(160, 100);
+        draw(&mut app, &ctx);
+        for _ in 0..20 {
+            tab(&mut app, &ctx);
+            // Space does nothing to a number, and opens the dropdown.
+            if !ctx.text_edit_focused() {
+                press(&mut app, &ctx, egui::Key::Space);
+            }
+            if egui::Popup::is_any_open(&ctx) || !app.modal_open() {
+                break;
+            }
+        }
+        assert!(egui::Popup::is_any_open(&ctx));
+        press(&mut app, &ctx, egui::Key::Escape);
+        assert!(app.resize_modal.is_open);
+        press(&mut app, &ctx, egui::Key::F1);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        press(&mut app, &ctx, egui::Key::Escape);
+        assert!(!app.modal_open());
+    }
+
+    #[test]
+    fn arrows_scroll_the_exif_list() {
+        let dir = TempDir::new("exif");
+        let a = dir.image("a.png", 10);
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+        let mut meta = app.engine.get_metadata().unwrap();
+        meta.exif_tags = (0..60).map(|i| (format!("Tag {i}"), "x".into())).collect();
+        app.info_modal.open(Some(meta));
+        draw(&mut app, &ctx);
+        let focused = ctx.memory(|m| m.focused());
+        let offset_after = |app: &mut ImgeApp, key| {
+            press(app, &ctx, key);
+            for _ in 0..60 {
+                press(app, &ctx, egui::Key::F1); // the scrolling is animated
+            }
+            app.info_modal.exif_scroll
+        };
+        let down = offset_after(&mut app, egui::Key::ArrowDown);
+        assert!(down > 0.0);
+        let page = offset_after(&mut app, egui::Key::PageDown);
+        assert!(page > down);
+        assert!(offset_after(&mut app, egui::Key::PageUp) < page);
+        assert_eq!(ctx.memory(|m| m.focused()), focused);
     }
 
     #[test]
