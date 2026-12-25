@@ -18,7 +18,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 arboard = "3.4"
 rfd = "0.18"
 kamadak-exif = "0.6.1"
-moxcms = "0.8"
+moxcms = "0.9"
 turbojpeg = { version = "1.5.1", default-features = false, features = ["pkg-config"] }
 libc = "0.2"
 fast_image_resize = { version = "6", features = ["image"] }
