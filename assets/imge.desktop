@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=imge
+GenericName=Image Viewer & Editor
+Comment=Fast, lightweight IrfanView-inspired image viewer and editor
+Exec=@BIN@ %F
+Icon=imge
+Terminal=false
+Categories=Graphics;Viewer;2DGraphics;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;image/x-bmp;image/gif;image/tiff;image/x-icon;image/vnd.microsoft.icon;image/heic;image/heif;
+StartupNotify=true
+StartupWMClass=imge
+Keywords=image;viewer;crop;resize;convert;photo;

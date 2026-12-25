@@ -113,16 +113,20 @@ Private memory is what imge alone uses. PSS adds its proportional share of libra
 A [`Makefile`](Makefile) is provided for building, desktop integration, and system installation:
 ```bash
 make build             # Compile optimized release binary (target/release/imge)
-make run [FILE=x.png]  # Build and run imge (optional file argument)
-make test              # Run unit test suite
-make install           # Install binary to ~/.local/bin/imge
-make install-desktop   # Install binary, desktop shortcut, icon & associate files
+make run FILE=x.png    # Build and run imge (FILE is optional)
+make dev               # Build and run a debug version
+make check             # Formatting, clippy and tests, as in CI (make lint + make test)
+make fmt               # Format the code
+make install           # Build and install to ~/.local: binary, menu entry and icons
 make associate-mime    # Set imge as default viewer for all supported image formats
-make uninstall         # Remove binary, desktop shortcut, and icon
+make uninstall         # Remove binary, menu entry and icons
 make clean             # Clean cargo build artifacts
-make distclean         # Deep clean target/ and local temporary caches
+make distclean         # Also delete backup files and .cache
 make help              # Show all available targets
 ```
+`make install` adds imge to "Open With" but does not change your default image viewer; `make associate-mime` does.
+
+To install for all users: `make build && sudo make install PREFIX=/usr/local`.
 
 ### Manual Cargo Commands
 To build the optimized release binary directly with Cargo:

@@ -19,12 +19,11 @@ jobs:
         # One test talks to a D-Bus of its own.
         run: pacman -Syu --noconfirm --needed base-devel git rust libjpeg-turbo pkgconf dbus
       - uses: actions/checkout@v7
-      - name: Format
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+      # The same commands as `make check` on your computer.
+      - name: Formatting and clippy
+        run: make lint
       - name: Tests
-        run: cargo test --locked
+        run: make test
 
   msrv:
     name: Minimum Rust version

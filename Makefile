@@ -1,147 +1,106 @@
-# ==============================================================================
-# imge - Fast Native Image Viewer & Manipulation Tool for Linux
-# Inspired by IrfanView
-# ==============================================================================
-
+# rustup installs into ~/.cargo/bin; find it even if it is not in PATH.
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-# `echo -e` is not portable to /bin/sh, so use bash.
-SHELL := /bin/bash
-
-CARGO ?= cargo
+# Installs for the current user by default. For everyone:
+#   make build && sudo make install PREFIX=/usr/local
+CARGO  ?= cargo
 PREFIX ?= $(HOME)/.local
-BIN_DIR ?= $(PREFIX)/bin
-APP_DIR ?= $(PREFIX)/share/applications
-TARGET_DIR = target
-RELEASE_BIN = $(TARGET_DIR)/release/imge
-DEBUG_BIN = $(TARGET_DIR)/debug/imge
+BIN    := target/release/imge
+FILE   ?=
+ARGS   ?=
+BINDIR  := $(DESTDIR)$(PREFIX)/bin
+APPDIR  := $(DESTDIR)$(PREFIX)/share/applications
+HICOLOR := $(DESTDIR)$(PREFIX)/share/icons/hicolor
+ICON_SIZES := 16 24 32 48 64 128 256 512
+MIME_TYPES := image/png image/jpeg image/webp image/bmp image/x-bmp image/gif image/tiff image/x-icon image/vnd.microsoft.icon image/heic image/heif
 # Keep local paths (home directory, username) out of release binaries.
 # Note: Cargo ignores build.rustflags when the RUSTFLAGS environment variable is set.
 CARGO_HOME_DIR := $(or $(CARGO_HOME),$(HOME)/.cargo)
 REMAP_PATHS = --config 'build.rustflags=["--remap-path-prefix=$(CARGO_HOME_DIR)=/cargo","--remap-path-prefix=$(CURDIR)=/imge"]'
 
-# Terminal color formatting
-CYAN  := \033[0;36m
-GREEN := \033[0;32m
-YELLOW := \033[0;33m
-RESET := \033[0m
+# Under sudo, HOME is root's: the default PREFIX would install into /root/.local.
+define not_root_home
+	@if [ "$$(id -u)" = 0 ] && [ "$(origin PREFIX)" = file ]; then \
+		echo "as root, give PREFIX: sudo make $@ PREFIX=/usr/local (or run make $@ without sudo)"; exit 1; fi
+endef
 
-# Supported MIME types for file associations
-MIME_TYPES := image/png image/jpeg image/webp image/bmp image/x-bmp image/gif image/tiff image/x-icon image/vnd.microsoft.icon image/heic image/heif
-MIME_LIST  := image/png;image/jpeg;image/webp;image/bmp;image/x-bmp;image/gif;image/tiff;image/x-icon;image/vnd.microsoft.icon;image/heic;image/heif;
+# Builds first, but never as root: that would leave root-owned files in target/.
+define build_unless_root
+	@if [ "$$(id -u)" != 0 ]; then $(MAKE) --no-print-directory build; \
+	elif [ ! -x $(BIN) ]; then echo "$(BIN) not found: run 'make build' first, without sudo"; exit 1; fi
+endef
 
-.PHONY: all help build release dev run check test bench clean distclean install install-desktop associate-mime uninstall
+# Tells the desktop about the change. Skipped for staged installs. An icon cache
+# is only updated if there is one: a new one would hide icons added later.
+define refresh
+	@if [ -z "$(DESTDIR)" ]; then \
+		update-desktop-database -q "$(APPDIR)" 2>/dev/null; \
+		if [ -f "$(HICOLOR)/icon-theme.cache" ]; then gtk-update-icon-cache -qtf "$(HICOLOR)"; fi; \
+		touch "$(HICOLOR)" 2>/dev/null; \
+	fi; true
+endef
 
-all: build
+.DEFAULT_GOAL := help
+.PHONY: help build release run dev test lint fmt check install associate-mime uninstall clean distclean bench
 
-help:
-	@echo -e "$(CYAN)imge - Fast Native Image Manipulation Application (Linux)$(RESET)"
-	@echo ""
-	@echo "Available targets:"
-	@echo -e "  $(GREEN)make build$(RESET)           Build optimized release binary ($(RELEASE_BIN))"
-	@echo -e "  $(GREEN)make run [FILE=img.png]$(RESET) Build and run imge (optional: FILE=/path/to/image)"
-	@echo -e "  $(GREEN)make dev$(RESET)             Run debug build without arguments"
-	@echo -e "  $(GREEN)make check$(RESET)           Fast compilation verification via cargo check"
-	@echo -e "  $(GREEN)make test$(RESET)            Run test suite"
-	@echo -e "  $(GREEN)make bench$(RESET)           Run automated benchmarks (startup, memory, engine)"
-	@echo -e "  $(GREEN)make install$(RESET)         Install binary to $(BIN_DIR)/imge"
-	@echo -e "  $(GREEN)make install-desktop$(RESET) Install desktop launcher, icon, and register file associations"
-	@echo -e "  $(GREEN)make associate-mime$(RESET)  Set imge as default viewer for all supported image types"
-	@echo -e "  $(GREEN)make uninstall$(RESET)       Remove binary, desktop entry, and icon"
-	@echo -e "  $(GREEN)make clean$(RESET)           Clean cargo build artifacts"
-	@echo -e "  $(GREEN)make distclean$(RESET)       Deep clean including target directory and temporary caches"
+help: ## Show this list
+	@awk -F ':.*## ' '/^[a-z-]+:.*## / {printf "  make %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-# Build optimized release binary
-build: release
+build: ## Build the optimised app (target/release/imge)
+	$(CARGO) build --release --locked $(REMAP_PATHS)
 
-release:
-	@echo -e "$(CYAN)Building optimized release binary...$(RESET)"
-	$(CARGO) build --release $(REMAP_PATHS)
-	@echo -e "$(GREEN)Release build ready: $(RELEASE_BIN)$(RESET)"
+release: build
 
-# Build and run with optional file parameter: make run FILE=/path/to/image.png
-run: build
-	./$(RELEASE_BIN) $(or $(FILE),$(ARGS))
+# Starts the binary directly: "cargo run" would build it again without REMAP_PATHS.
+run: build ## Build and start (make run FILE=photo.png)
+	./$(BIN) $(if $(FILE),"$(FILE)") $(ARGS)
 
-# Dev mode (cargo run)
-dev:
-	$(CARGO) run -- $(or $(FILE),$(ARGS))
+dev: ## Build and start a debug version
+	$(CARGO) run -- $(if $(FILE),"$(FILE)") $(ARGS)
 
-# Fast type check
-check:
-	$(CARGO) check
+test: ## Run all tests
+	$(CARGO) test --locked
 
-# Test suite
-test:
-	$(CARGO) test
+lint: ## Check formatting and common mistakes
+	$(CARGO) fmt --all --check
+	$(CARGO) clippy --all-targets --locked -- -D warnings
 
-# Automated benchmarks
-bench: release
-	@python3 bench/run_benchmarks.py
+fmt: ## Format the code
+	$(CARGO) fmt --all
 
-# Clean cargo cache
-clean:
-	$(CARGO) clean
+check: lint test ## What CI runs: do this before a push
 
-# Deep clean
-distclean: clean
-	rm -f *.rs.bk *~
-	rm -rf .cache
+bench: build ## Measure startup, memory and image operations
+	python3 bench/run_benchmarks.py
 
-# Install release binary only
-install: release
-	@mkdir -p $(BIN_DIR)
-	@install -m 755 $(RELEASE_BIN) $(BIN_DIR)/imge
-	@echo -e "$(GREEN)Installed imge binary to $(BIN_DIR)/imge$(RESET)"
-
-# Setup desktop shortcut, application icon, and file associations
-install-desktop: install
-	@mkdir -p $(APP_DIR)
-	@for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do \
-		if [ -f assets/icons/$$size.png ]; then \
-			mkdir -p $(PREFIX)/share/icons/hicolor/$$size/apps; \
-			install -m 644 assets/icons/$$size.png $(PREFIX)/share/icons/hicolor/$$size/apps/imge.png; \
-		fi \
+install: ## Build and install the app, menu entry and icons
+	$(not_root_home)
+	$(build_unless_root)
+	install -Dm755 $(BIN) "$(BINDIR)/imge"
+	install -Dm644 assets/imge.desktop "$(APPDIR)/imge.desktop"
+	sed -i 's|@BIN@|$(PREFIX)/bin/imge|' "$(APPDIR)/imge.desktop"
+	for s in $(ICON_SIZES); do \
+		install -Dm644 "assets/icons/$${s}x$${s}.png" "$(HICOLOR)/$${s}x$${s}/apps/imge.png" || exit 1; \
 	done
-	@mkdir -p $(PREFIX)/share/icons/hicolor/scalable/apps
-	@install -m 644 assets/icons/imge.svg $(PREFIX)/share/icons/hicolor/scalable/apps/imge.svg
-	@gtk-update-icon-cache -f -t $(PREFIX)/share/icons/hicolor 2>/dev/null || true
-	@echo -e "$(GREEN)Installed application icons to $(PREFIX)/share/icons/hicolor/...$(RESET)"
-	@printf "[Desktop Entry]\n\
-Type=Application\n\
-Name=imge\n\
-GenericName=Image Viewer & Editor\n\
-Comment=Fast, lightweight IrfanView-inspired image viewer and editor\n\
-Exec=$(BIN_DIR)/imge %%F\n\
-Icon=imge\n\
-Terminal=false\n\
-Categories=Graphics;Viewer;2DGraphics;\n\
-MimeType=$(MIME_LIST)\n\
-StartupNotify=true\n\
-StartupWMClass=imge\n\
-Keywords=image;viewer;crop;resize;convert;photo;\n" > $(APP_DIR)/imge.desktop
-	@update-desktop-database $(APP_DIR) 2>/dev/null || true
-	@echo -e "$(GREEN)Created desktop launcher: $(APP_DIR)/imge.desktop$(RESET)"
-	@$(MAKE) associate-mime
+	install -Dm644 assets/icons/imge.svg "$(HICOLOR)/scalable/apps/imge.svg"
+	$(refresh)
+	@echo "To open images with imge by default: make associate-mime"
 
-# Associate all supported image MIME types with imge
-associate-mime:
-	@echo -e "$(CYAN)Associating supported image formats with imge...$(RESET)"
+associate-mime: ## Make imge the default viewer for all its image types
 	@for mime in $(MIME_TYPES); do \
 		xdg-mime default imge.desktop $$mime 2>/dev/null || true; \
-		gio mime $$mime imge.desktop 2>/dev/null || true; \
+		gio mime $$mime imge.desktop >/dev/null 2>&1 || true; \
 	done
-	@echo -e "$(GREEN)imge is now associated as default viewer for:$(RESET)"
-	@echo -e "  $(YELLOW)PNG, JPEG, WebP, BMP, GIF, TIFF, ICO, and HEIC/HEIF$(RESET)"
 
-# Uninstall all files
-uninstall:
-	@rm -f $(BIN_DIR)/imge
-	@rm -f $(APP_DIR)/imge.desktop
-	@for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do \
-		rm -f $(PREFIX)/share/icons/hicolor/$$size/apps/imge.png; \
-	done
-	@rm -f $(PREFIX)/share/icons/hicolor/scalable/apps/imge.svg
-	@gtk-update-icon-cache -f -t $(PREFIX)/share/icons/hicolor 2>/dev/null || true
-	@update-desktop-database $(APP_DIR) 2>/dev/null || true
-	@echo -e "$(GREEN)Removed imge binary, desktop entry, and icons.$(RESET)"
+uninstall: ## Remove what install added
+	$(not_root_home)
+	rm -f "$(BINDIR)/imge" "$(APPDIR)/imge.desktop" \
+		"$(HICOLOR)"/*/apps/imge.png "$(HICOLOR)/scalable/apps/imge.svg"
+	$(refresh)
+
+clean: ## Delete build files (target/)
+	$(CARGO) clean
+
+distclean: clean ## Also delete backup files and .cache
+	rm -f *.rs.bk *~
+	rm -rf .cache
