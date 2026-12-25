@@ -117,9 +117,14 @@ pub struct LoadedImage {
     icc_profile: Option<Vec<u8>>,
     /// The file holds more frames, pages or sizes than the one that was decoded.
     multi_frame: bool,
+    /// What the file really is, whatever its name says. None for HEIC.
+    format: Option<ImageFormat>,
+    /// EXIF data of a HEIC file, cleaned for other formats.
+    heic_exif: Option<Vec<u8>>,
 }
 
-/// True if saving over this file would drop animation frames, pages or icon sizes.
+/// True if saving over this file would drop animation frames, pages, icon sizes, or the
+/// video of a motion photo.
 fn has_multiple_frames(data: &[u8], format: ImageFormat) -> bool {
     use image::codecs::{png::PngDecoder, webp::WebPDecoder};
 
@@ -130,6 +135,7 @@ fn has_multiple_frames(data: &[u8], format: ImageFormat) -> bool {
         }
         ImageFormat::WebP => WebPDecoder::new(Cursor::new(data)).is_ok_and(|d| d.has_animation()),
         ImageFormat::Tiff => tiff_has_second_page(data).unwrap_or(false),
+        ImageFormat::Jpeg => jpeg_meta::has_extras(data),
         ImageFormat::Ico => data.get(4..6).is_some_and(|n| n[0] > 1 || n[1] > 0),
         _ => false,
     }
@@ -199,13 +205,24 @@ pub fn decode_file(path: &Path) -> Result<LoadedImage, String> {
 
     // Decide by content, not name: a misnamed JPEG still opens normally.
     if crate::heic::is_heic_data(&data) {
-        let image = crate::heic::decode(&data, path).map_err(|e| fail(&e))?;
+        let decoded = crate::heic::decode(path).map_err(|e| fail(&e))?;
+        let heic_exif = decoded.exif.map(|mut exif| {
+            jpeg_meta::remove_exif_thumbnail(&mut exif);
+            // The pixels are already upright.
+            patch_tiff_orientation(&mut exif);
+            exif
+        });
         return Ok(LoadedImage {
-            image: Arc::new(image),
+            image: Arc::new(decoded.image),
             stamp,
-            jpeg_metadata: Vec::new(),
-            icc_profile: None,
+            jpeg_metadata: heic_exif
+                .as_deref()
+                .map(jpeg_meta::exif_segment)
+                .unwrap_or_default(),
+            icc_profile: decoded.icc_profile,
             multi_frame: false,
+            format: None,
+            heic_exif,
         });
     }
 
@@ -244,6 +261,8 @@ pub fn decode_file(path: &Path) -> Result<LoadedImage, String> {
         jpeg_metadata: jpeg_meta::extract_segments(&data),
         icc_profile,
         multi_frame,
+        format,
+        heic_exif: None,
     })
 }
 
@@ -361,6 +380,9 @@ pub enum EdgePolicy {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum LosslessError {
     PartialEdge,
+    /// The file has further pictures, such as an HDR brightness map, that would no
+    /// longer match.
+    ExtraPictures,
     Failed(String),
 }
 
@@ -368,6 +390,7 @@ impl std::fmt::Display for LosslessError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::PartialEdge => f.write_str("the image edges do not fill whole JPEG blocks"),
+            Self::ExtraPictures => f.write_str("the file holds further pictures"),
             Self::Failed(message) => f.write_str(message),
         }
     }
@@ -384,6 +407,8 @@ pub struct LosslessJpegConfig {
     pub op: JpegLosslessOp,
     pub create_backup: bool,
     pub edges: EdgePolicy,
+    /// Go ahead although further pictures in the file have to be left out.
+    pub drop_extra_pictures: bool,
     pub reset_exif_orientation: bool,
     pub destination_path: Option<PathBuf>,
 }
@@ -400,6 +425,10 @@ impl LosslessJob {
         let Self { src_path, config } = self;
         let src_bytes = std::fs::read(&src_path)
             .map_err(|e| format!("Failed to read source JPEG file: {e}"))?;
+
+        if !config.drop_extra_pictures && jpeg_meta::has_listed_pictures(&src_bytes) {
+            return Err(LosslessError::ExtraPictures);
+        }
 
         // When the orientation tag is being reset, fold it into the transform so the
         // result matches what was on screen plus the requested operation.
@@ -429,6 +458,9 @@ impl LosslessJob {
         if config.reset_exif_orientation {
             reset_exif_orientation(&mut out_bytes);
         }
+        jpeg_meta::drop_outdated_previews(&mut out_bytes);
+        // The video of a motion photo, for example. Programs find it from the end.
+        out_bytes.extend_from_slice(&jpeg_meta::appended_data(&src_bytes));
 
         let target_path = config.destination_path.unwrap_or_else(|| src_path.clone());
         if config.create_backup && target_path == src_path {
@@ -490,6 +522,11 @@ pub fn is_jpeg_path(path: &Path) -> bool {
     ImageFormat::from_path(path).is_ok_and(|format| format == ImageFormat::Jpeg)
 }
 
+/// The format that a file of this name is written in.
+fn format_for(path: &Path) -> ImageFormat {
+    ImageFormat::from_path(path).unwrap_or(ImageFormat::Png)
+}
+
 /// Encodes an image and writes it to disk; can run on a background thread.
 pub struct SaveJob {
     image: Arc<DynamicImage>,
@@ -497,11 +534,13 @@ pub struct SaveJob {
     options: JpegOptions,
     jpeg_metadata: Vec<u8>,
     icc_profile: Option<Vec<u8>>,
+    heic_exif: Option<Vec<u8>>,
 }
 
 pub struct SavedFile {
     pub path: PathBuf,
     len: u64,
+    stamp: Option<FileStamp>,
 }
 
 impl SaveJob {
@@ -509,6 +548,7 @@ impl SaveJob {
         let data = self.encode()?;
         write_atomic(&self.path, &data).map_err(|e| format!("Failed to write file: {e}"))?;
         Ok(SavedFile {
+            stamp: file_stamp(&self.path),
             path: self.path,
             len: data.len() as u64,
         })
@@ -520,12 +560,7 @@ impl SaveJob {
             jpeg::JpegEncoder, png::PngEncoder, tiff::TiffEncoder, webp::WebPEncoder,
         };
 
-        let ext = self
-            .path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("png");
-        let format = ImageFormat::from_extension(ext).unwrap_or(ImageFormat::Png);
+        let format = format_for(&self.path);
         let img = &*self.image;
         let icc = self.icc_profile.as_deref();
         let fail = |e: image::ImageError| format!("Failed to save image: {e}");
@@ -555,12 +590,15 @@ impl SaveJob {
                 let icc = icc
                     .filter(|icc| color::profile_fits(icc, img.color().has_color()))
                     .map(<[u8]>::to_vec);
-                // Fails only for formats without profile support.
+                // These fail only for formats without support for them.
                 macro_rules! encode {
                     ($encoder:expr) => {{
                         let mut encoder = $encoder;
                         if let Some(icc) = icc {
                             let _ = encoder.set_icc_profile(icc);
+                        }
+                        if let Some(exif) = &self.heic_exif {
+                            let _ = encoder.set_exif_metadata(exif.clone());
                         }
                         img.write_with_encoder(encoder).map_err(fail)?;
                     }};
@@ -629,6 +667,9 @@ pub struct ImageEngine {
     jpeg_metadata: Vec<u8>,
     icc_profile: Option<Vec<u8>>,
     multi_frame: bool,
+    /// What the file really is, whatever its name says. None for HEIC.
+    format: Option<ImageFormat>,
+    heic_exif: Option<Vec<u8>>,
     /// True while `current` is exactly what decoding `file_path` produced.
     pristine: bool,
 }
@@ -677,6 +718,8 @@ impl ImageEngine {
         self.jpeg_metadata = loaded.jpeg_metadata;
         self.icc_profile = loaded.icc_profile;
         self.multi_frame = loaded.multi_frame;
+        self.format = loaded.format;
+        self.heic_exif = loaded.heic_exif;
         self.current = Some(loaded.image);
         self.file_path = Some(path);
         self.is_modified = false;
@@ -700,6 +743,8 @@ impl ImageEngine {
             jpeg_metadata: std::mem::take(&mut self.jpeg_metadata),
             icc_profile: self.icc_profile.take(),
             multi_frame: self.multi_frame,
+            format: self.format,
+            heic_exif: self.heic_exif.take(),
         };
         Some((path, loaded))
     }
@@ -708,6 +753,8 @@ impl ImageEngine {
         self.is_modified = path.is_none();
         self.current = Some(Arc::new(img));
         self.file_size = path.as_deref().and_then(file_stamp).map(|(_, len)| len);
+        self.format = path.as_deref().map(format_for);
+        self.heic_exif = None;
         self.file_path = path;
         self.stamp = None;
         self.jpeg_metadata.clear();
@@ -858,12 +905,15 @@ impl ImageEngine {
             options,
             jpeg_metadata: self.jpeg_metadata.clone(),
             icc_profile: self.icc_profile.clone(),
+            heic_exif: self.heic_exif.clone(),
         })
     }
 
     pub fn finish_save(&mut self, saved: SavedFile) {
+        self.format = Some(format_for(&saved.path));
         self.file_path = Some(saved.path);
         self.file_size = Some(saved.len);
+        self.stamp = saved.stamp;
         self.is_modified = false;
         self.pristine = false;
         self.multi_frame = false;
@@ -872,6 +922,38 @@ impl ImageEngine {
     /// True if the open file holds frames, pages or sizes besides the one shown.
     pub fn is_multi_frame(&self) -> bool {
         self.multi_frame
+    }
+
+    /// True if `path` is the open file and another program changed it since.
+    pub fn changed_on_disk(&self, path: &Path) -> bool {
+        self.stamp.is_some()
+            && self.file_path.as_deref() == Some(path)
+            && file_stamp(path).is_some_and(|now| Some(now) != self.stamp)
+    }
+
+    /// True if saving under the current name writes the format the file has now. Not so
+    /// for HEIC, which cannot be written, and for files whose name is misleading.
+    pub fn name_fits_format(&self) -> bool {
+        self.file_path
+            .as_deref()
+            .is_some_and(|path| self.format == Some(format_for(path)))
+    }
+
+    /// The current file name, with an extension that says what the file really is.
+    pub fn name_for_saving(&self) -> Option<PathBuf> {
+        let name = Path::new(self.file_path.as_ref()?.file_name()?);
+        if self.name_fits_format() && name.extension().is_some() {
+            return Some(name.to_path_buf());
+        }
+        let ext = self.format.map_or("png", |f| f.extensions_str()[0]);
+        if crate::heic::is_heic_extension(name) || ImageFormat::from_path(name).is_ok() {
+            return Some(name.with_extension(ext));
+        }
+        // Not an image extension, so it is part of the name.
+        let mut name = name.as_os_str().to_owned();
+        name.push(".");
+        name.push(ext);
+        Some(name.into())
     }
 
     pub fn has_transparency(&self) -> bool {
@@ -883,13 +965,7 @@ impl ImageEngine {
     }
 
     pub fn is_jpeg_file(&self) -> bool {
-        self.file_path.as_deref().is_some_and(is_jpeg_path)
-    }
-
-    pub fn is_heic_file(&self) -> bool {
-        self.file_path
-            .as_deref()
-            .is_some_and(crate::heic::is_heic_extension)
+        self.file_path.is_some() && self.format == Some(ImageFormat::Jpeg)
     }
 
     pub fn apply_lossless_jpeg_transform(
@@ -908,10 +984,7 @@ impl ImageEngine {
             return Err("Source file does not exist on disk.".to_string());
         }
         if !self.is_jpeg_file() {
-            return Err(
-                "JPG Lossless operations can only be performed on JPEG (.jpg / .jpeg) files."
-                    .to_string(),
-            );
+            return Err("JPG Lossless operations can only be performed on JPEG files.".to_string());
         }
         Ok(LosslessJob { src_path, config })
     }
@@ -1265,6 +1338,7 @@ mod tests {
             op: JpegLosslessOp::Rot90,
             create_backup: true,
             edges: EdgePolicy::Refuse,
+            drop_extra_pictures: false,
             reset_exif_orientation: true,
             destination_path: None,
         };
@@ -1282,6 +1356,7 @@ mod tests {
             op: JpegLosslessOp::Rot180,
             create_backup: false,
             edges: EdgePolicy::Refuse,
+            drop_extra_pictures: false,
             reset_exif_orientation: true,
             destination_path: None,
         };
@@ -1353,6 +1428,7 @@ mod tests {
             op: JpegLosslessOp::Rot90,
             create_backup: false,
             edges: EdgePolicy::Refuse,
+            drop_extra_pictures: false,
             reset_exif_orientation: true,
             destination_path: None,
         };
@@ -1546,6 +1622,7 @@ mod tests {
             op: JpegLosslessOp::Rot90,
             create_backup: true,
             edges: EdgePolicy::Refuse,
+            drop_extra_pictures: false,
             reset_exif_orientation: true,
             destination_path: None,
         };
@@ -1567,6 +1644,72 @@ mod tests {
         assert!(second.exists());
         for file in [path, first, second] {
             std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    const ROTATE: LosslessJpegConfig = LosslessJpegConfig {
+        op: JpegLosslessOp::Rot90,
+        create_backup: false,
+        edges: EdgePolicy::Refuse,
+        drop_extra_pictures: false,
+        reset_exif_orientation: true,
+        destination_path: None,
+    };
+
+    #[test]
+    fn test_motion_photo_keeps_its_video_when_rotated() {
+        const VIDEO: &[u8] = b"\0\0\0\x18ftypmp42 and the rest of the video";
+        let path = write_oriented_jpeg("imge_motion", 64, 32, 6);
+        let mut data = std::fs::read(&path).unwrap();
+        data.extend_from_slice(VIDEO);
+        std::fs::write(&path, data).unwrap();
+
+        let mut engine = ImageEngine::new();
+        engine.load_file(&path).unwrap();
+        assert!(engine.is_multi_frame(), "saving has to ask first");
+        engine.apply_lossless_jpeg_transform(&ROTATE).unwrap();
+        assert!(std::fs::read(&path).unwrap().ends_with(VIDEO));
+        engine.load_file(&path).unwrap();
+        assert_eq!(engine.dimensions(), (64, 32));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn test_misnamed_files_get_a_fitting_name() {
+        let jpeg = write_oriented_jpeg("imge_misnamed", 16, 16, 1);
+        for (name, fits, expected) in [
+            ("a.jpeg", true, "a.jpeg"),
+            ("a.jpg_large", false, "a.jpg_large.jpg"),
+            ("my.holiday", false, "my.holiday.jpg"),
+            ("photo", false, "photo.jpg"),
+            ("a.png", false, "a.jpg"),
+        ] {
+            let mut engine = ImageEngine::new();
+            engine.set_loaded(Path::new("/tmp").join(name), decode_file(&jpeg).unwrap());
+            assert_eq!(engine.name_fits_format(), fits, "{name}");
+            assert_eq!(engine.name_for_saving(), Some(expected.into()));
+            assert!(engine.is_jpeg_file());
+
+            // As HEIC content.
+            engine.format = None;
+            assert!(!engine.name_fits_format());
+        }
+        std::fs::remove_file(jpeg).unwrap();
+    }
+
+    #[test]
+    fn test_heic_exif_reaches_the_formats_that_can_hold_it() {
+        let exif = exif_segment(1)[10..].to_vec();
+        let mut engine = ImageEngine::new();
+        engine.load_dynamic_image(create_test_image(8, 8), None);
+        engine.jpeg_metadata = jpeg_meta::exif_segment(&exif);
+        engine.heic_exif = Some(exif.clone());
+        for ext in ["jpg", "png", "webp"] {
+            let path = temp_path(&format!("heic_exif.{ext}"));
+            engine.save(&path, 90).unwrap();
+            let data = std::fs::read(&path).unwrap();
+            assert!(data.windows(exif.len()).any(|w| w == exif), "{ext}");
+            std::fs::remove_file(path).unwrap();
         }
     }
 }

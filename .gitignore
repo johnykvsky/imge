@@ -28,6 +28,3 @@ bench/assets/
 bench/benchmark_results.json
 bench/REPORT.md
 
-
-# macOS Finder metadata
-.DS_Store

@@ -1,39 +1,16 @@
 //! Every user command, and the keyboard shortcuts that trigger them.
 
-use eframe::egui::{Event, InputState, Key, Modifiers};
+use eframe::egui::{Event, InputState, Key, Modifiers, ThemePreference};
 use std::path::PathBuf;
 
 use crate::image_engine::JpegLosslessOp;
 
-/// The primary shortcut modifier: Cmd on macOS, Ctrl elsewhere.
-#[cfg(target_os = "macos")]
-pub const MOD_KEY_LABEL: &str = "Cmd";
-#[cfg(not(target_os = "macos"))]
+/// The primary shortcut modifier, as menus show it.
 pub const MOD_KEY_LABEL: &str = "Ctrl";
 
-/// Fullscreen shortcut label: macOS uses F11 for Show Desktop, so it also
-/// gets the system-standard Cmd+Ctrl+F.
-#[cfg(target_os = "macos")]
-pub const FULLSCREEN_LABEL: &str = "F11 / Cmd+Ctrl+F";
-#[cfg(not(target_os = "macos"))]
-pub const FULLSCREEN_LABEL: &str = "F11";
-
-/// True for the platform's fullscreen chord besides F11 (Cmd+Ctrl+F on macOS).
-fn is_fullscreen_chord(modifiers: &Modifiers) -> bool {
-    cfg!(target_os = "macos") && is_command(modifiers) && modifiers.ctrl
-}
-
-/// True when the platform's primary shortcut modifier is held
-/// (Command on macOS, Control on Linux/Windows).
+/// True when the primary shortcut modifier is held.
 pub fn is_command(modifiers: &Modifiers) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        modifiers.command || modifiers.mac_cmd
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        modifiers.ctrl
-    }
+    modifiers.ctrl
 }
 
 /// A user command. Menus, toolbar, shortcuts and drag & drop all go through these.
@@ -62,6 +39,7 @@ pub enum Action {
     Zoom100,
     ZoomFit,
     TogglePreload,
+    SetTheme(ThemePreference),
     ToggleFullscreen,
     Next,
     Prev,
@@ -137,18 +115,13 @@ pub fn from_input(i: &InputState, text_pasted: &mut bool) -> Vec<Action> {
     let mut actions = clipboard_actions(&i.events, text_pasted);
     let cmd = is_command(&i.modifiers);
     let (shift, alt) = (i.modifiers.shift, i.modifiers.alt);
-    // On macOS Ctrl is not the shortcut modifier, but Ctrl+letter should
-    // still not trigger the single-key image commands.
-    let plain = !cmd && !alt && !i.modifiers.ctrl;
+    let plain = !cmd && !alt;
     let key = |k| i.key_pressed(k);
 
     let bindings = [
         (cmd && key(Key::Q), Action::Quit),
         (key(Key::Escape), Action::Escape),
-        (
-            key(Key::F11) || (is_fullscreen_chord(&i.modifiers) && key(Key::F)),
-            Action::ToggleFullscreen,
-        ),
+        (key(Key::F11), Action::ToggleFullscreen),
         (cmd && key(Key::O), Action::Open),
         (cmd && !shift && key(Key::S), Action::Save),
         (cmd && shift && key(Key::S), Action::SaveAs),
@@ -182,14 +155,7 @@ mod tests {
     use super::*;
 
     fn cmd_mods() -> Modifiers {
-        #[cfg(target_os = "macos")]
-        {
-            Modifiers::MAC_CMD
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Modifiers::CTRL
-        }
+        Modifiers::CTRL
     }
 
     fn release(key: Key, modifiers: Modifiers) -> Event {
@@ -245,10 +211,6 @@ mod tests {
         assert!(is_command(&cmd_mods()));
         assert!(!is_command(&Modifiers::NONE));
         assert!(!is_command(&Modifiers::ALT));
-        // Ctrl is not the shortcut modifier on macOS (Cmd is), and vice versa.
-        #[cfg(target_os = "macos")]
-        assert!(!is_command(&Modifiers::CTRL));
-        #[cfg(not(target_os = "macos"))]
         assert!(!is_command(&Modifiers::MAC_CMD));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "imge"
-version = "0.0.8"
+version = "0.0.9"
 default-run = "imge"
 edition = "2024"
 rust-version = "1.95"
@@ -29,10 +29,13 @@ raw-window-handle = "0.6"
 x11rb = { version = "0.14", default-features = false, features = ["dl-libxcb", "allow-unsafe-code"] }
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
 url = "2.5"
+# Only to keep file tags (extended attributes) when saving.
+rustix = { version = "1", features = ["fs"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSString", "NSURL"] }
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# A test plays the desktop portal.
+zbus = { version = "6", default-features = false, features = ["service"] }
+
 
 [profile.release]
 opt-level = 3

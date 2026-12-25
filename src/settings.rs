@@ -1,10 +1,36 @@
 //! User preferences, stored as `key=value` lines in
-//! `~/.config/imge/config` (Linux) or `~/Library/Application Support/imge/config` (macOS).
+//! `~/.config/imge/config`.
 
+use eframe::egui::ThemePreference;
 use std::io;
 use std::path::PathBuf;
 
 use crate::atomic_file::write_atomic;
+
+pub const MIN_WINDOW: [f32; 2] = [400.0, 300.0];
+
+/// The window as it was when imge was last closed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Window {
+    /// Its size when not maximized.
+    pub size: [f32; 2],
+    pub maximized: bool,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            size: [1024.0, 720.0],
+            maximized: false,
+        }
+    }
+}
+
+fn parse_size(text: &str) -> Option<[f32; 2]> {
+    let (width, height) = text.split_once('x')?;
+    let side = |text: &str, min: f32| Some((text.trim().parse::<u16>().ok()? as f32).max(min));
+    Some([side(width, MIN_WINDOW[0])?, side(height, MIN_WINDOW[1])?])
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -12,6 +38,9 @@ pub struct Settings {
     pub preload: bool,
     /// Last quality chosen for saving JPEGs, 1 to 100.
     pub jpeg_quality: u8,
+    /// `System` follows the desktop.
+    pub theme: ThemePreference,
+    pub window: Window,
 }
 
 impl Default for Settings {
@@ -19,23 +48,12 @@ impl Default for Settings {
         Self {
             preload: false,
             jpeg_quality: 90,
+            theme: ThemePreference::System,
+            window: Window::default(),
         }
     }
 }
 
-#[cfg(target_os = "macos")]
-fn config_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("imge")
-            .join("config"),
-    )
-}
-
-#[cfg(not(target_os = "macos"))]
 fn config_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -76,6 +94,19 @@ impl Settings {
                         settings.jpeg_quality = quality.clamp(1, 100);
                     }
                 }
+                "theme" => {
+                    settings.theme = match value {
+                        "light" => ThemePreference::Light,
+                        "dark" => ThemePreference::Dark,
+                        _ => ThemePreference::System,
+                    }
+                }
+                "window" => {
+                    if let Some(size) = parse_size(value) {
+                        settings.window.size = size;
+                    }
+                }
+                "maximized" => settings.window.maximized = value == "true",
                 _ => {}
             }
         }
@@ -83,9 +114,15 @@ impl Settings {
     }
 
     fn serialize(&self) -> String {
+        let theme = match self.theme {
+            ThemePreference::System => "auto",
+            ThemePreference::Light => "light",
+            ThemePreference::Dark => "dark",
+        };
+        let [width, height] = self.window.size;
         format!(
-            "preload={}\njpeg_quality={}\n",
-            self.preload, self.jpeg_quality
+            "preload={}\njpeg_quality={}\ntheme={theme}\nwindow={width:.0}x{height:.0}\nmaximized={}\n",
+            self.preload, self.jpeg_quality, self.window.maximized
         )
     }
 }
@@ -100,6 +137,11 @@ mod tests {
             let settings = Settings {
                 preload,
                 jpeg_quality: 75,
+                theme: ThemePreference::Light,
+                window: Window {
+                    size: [800.0, 600.0],
+                    maximized: preload,
+                },
             };
             assert_eq!(Settings::parse(&settings.serialize()), settings);
         }
@@ -111,6 +153,10 @@ mod tests {
         assert_eq!(Settings::parse("garbage\nunknown=1"), Settings::default());
         assert_eq!(Settings::parse("jpeg_quality=abc").jpeg_quality, 90);
         assert_eq!(Settings::parse("jpeg_quality=0").jpeg_quality, 1);
+        let window = |text| Settings::parse(text).window.size;
+        assert_eq!(window("window=1x1"), MIN_WINDOW);
+        assert_eq!(window("window=NaNx-5"), Window::default().size);
+        assert_eq!(window("window=800"), Window::default().size);
         assert!(!Settings::default().preload);
         assert!(Settings::parse(" preload = true ").preload);
     }

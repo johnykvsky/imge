@@ -1,9 +1,6 @@
-#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
 use zbus::OwnedVariant;
-#[cfg(target_os = "linux")]
 use zbus::export::ordered_stream::OrderedStreamExt as _;
 
 pub struct ImageSaveFilter {
@@ -74,14 +71,11 @@ pub fn get_default_filter_index(ext: Option<&str>) -> usize {
     0 // Default to PNG
 }
 
-#[cfg(target_os = "linux")]
 type PortalFilter = (String, Vec<(u32, String)>);
 
 /// The chosen path and filter label, or None if the user cancelled.
-#[cfg(target_os = "linux")]
 type PortalSelection = Option<(PathBuf, Option<String>)>;
 
-#[cfg(target_os = "linux")]
 fn portal_save_file(
     title: &str,
     current_name: &str,
@@ -97,7 +91,6 @@ fn portal_save_file(
     ))
 }
 
-#[cfg(target_os = "linux")]
 async fn portal_save_file_async(
     title: &str,
     current_name: &str,
@@ -274,8 +267,7 @@ impl SaveTarget {
     }
 }
 
-/// Shows the save dialog and waits for it. On Linux this may run on any thread; macOS
-/// requires the main one.
+/// Shows the save dialog and waits for it. This may run on any thread.
 pub fn prompt_save_file(
     title: &str,
     suggested_name: &str,
@@ -290,7 +282,6 @@ pub fn prompt_save_file(
             .any(|heic| ext.eq_ignore_ascii_case(heic))
     });
 
-    #[cfg(target_os = "linux")]
     if let Ok(selection) = portal_save_file(
         title,
         suggested_name,
@@ -401,7 +392,6 @@ mod tests {
         assert_eq!(resolved2, PathBuf::from("/path/to/my_file.png"));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn test_portal_filter_owned_value_deserialization() {
         let pf: PortalFilter = (

@@ -185,30 +185,15 @@ mod tests {
         if std::env::var("DISPLAY").is_ok() {
             let res = x11rb::connect(None);
             assert!(res.is_ok(), "x11rb::connect failed: {:?}", res.err());
-            let (conn, screen_num) = res.unwrap();
-            let screen = &conn.setup().roots[screen_num];
-            let root = screen.root;
+            // Only looks: this is the desktop of whoever runs the tests.
+            let (conn, _) = res.unwrap();
             let net_startup_id = conn
                 .intern_atom(false, b"_NET_STARTUP_ID")
                 .unwrap()
                 .reply()
                 .unwrap()
                 .atom;
-            let cookie = conn.change_property8(
-                PropMode::REPLACE,
-                root,
-                net_startup_id,
-                AtomEnum::STRING,
-                b"test_prop",
-            );
-            assert!(
-                cookie.is_ok(),
-                "change_property8 failed: {:?}",
-                cookie.err()
-            );
-            let checked = cookie.unwrap().check();
-            assert!(checked.is_ok(), "checked failed: {:?}", checked.err());
-            conn.flush().unwrap();
+            assert_ne!(net_startup_id, 0);
         }
     }
 }

@@ -149,6 +149,7 @@ fn main() {
         op: JpegLosslessOp::Rot90,
         create_backup: false,
         edges: EdgePolicy::Keep,
+        drop_extra_pictures: false,
         reset_exif_orientation: false,
         destination_path: Some(PathBuf::from("/tmp/imge_bench_4k_lossless.jpg")),
     };

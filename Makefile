@@ -1,11 +1,11 @@
 # ==============================================================================
-# imge - Fast Native Image Viewer & Manipulation Tool for Linux and macOS
+# imge - Fast Native Image Viewer & Manipulation Tool for Linux
 # Inspired by IrfanView
 # ==============================================================================
 
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-# `echo -e` is not portable to /bin/sh (macOS prints a literal "-e"), so use bash.
+# `echo -e` is not portable to /bin/sh, so use bash.
 SHELL := /bin/bash
 
 CARGO ?= cargo
@@ -19,11 +19,6 @@ DEBUG_BIN = $(TARGET_DIR)/debug/imge
 # Note: Cargo ignores build.rustflags when the RUSTFLAGS environment variable is set.
 CARGO_HOME_DIR := $(or $(CARGO_HOME),$(HOME)/.cargo)
 REMAP_PATHS = --config 'build.rustflags=["--remap-path-prefix=$(CARGO_HOME_DIR)=/cargo","--remap-path-prefix=$(CURDIR)=/imge"]'
-# macOS bundle settings
-MACOS_APP = $(TARGET_DIR)/imge.app
-MACOS_INSTALL_DIR ?= /Applications
-UNAME_S := $(shell uname -s)
-MACOS_VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 # Terminal color formatting
 CYAN  := \033[0;36m
@@ -35,12 +30,12 @@ RESET := \033[0m
 MIME_TYPES := image/png image/jpeg image/webp image/bmp image/x-bmp image/gif image/tiff image/x-icon image/vnd.microsoft.icon image/heic image/heif
 MIME_LIST  := image/png;image/jpeg;image/webp;image/bmp;image/x-bmp;image/gif;image/tiff;image/x-icon;image/vnd.microsoft.icon;image/heic;image/heif;
 
-.PHONY: all help build release dev run check test bench packages clean distclean install install-desktop associate-mime uninstall bundle-macos install-macos uninstall-macos
+.PHONY: all help build release dev run check test bench clean distclean install install-desktop associate-mime uninstall
 
 all: build
 
 help:
-	@echo -e "$(CYAN)imge - Fast Native Image Manipulation Application (Linux & macOS)$(RESET)"
+	@echo -e "$(CYAN)imge - Fast Native Image Manipulation Application (Linux)$(RESET)"
 	@echo ""
 	@echo "Available targets:"
 	@echo -e "  $(GREEN)make build$(RESET)           Build optimized release binary ($(RELEASE_BIN))"
@@ -49,14 +44,10 @@ help:
 	@echo -e "  $(GREEN)make check$(RESET)           Fast compilation verification via cargo check"
 	@echo -e "  $(GREEN)make test$(RESET)            Run test suite"
 	@echo -e "  $(GREEN)make bench$(RESET)           Run automated benchmarks (startup, memory, engine)"
-	@echo -e "  $(GREEN)make packages$(RESET)        List newer versions of dependencies (changes nothing)"
 	@echo -e "  $(GREEN)make install$(RESET)         Install binary to $(BIN_DIR)/imge"
 	@echo -e "  $(GREEN)make install-desktop$(RESET) Install desktop launcher, icon, and register file associations"
 	@echo -e "  $(GREEN)make associate-mime$(RESET)  Set imge as default viewer for all supported image types"
 	@echo -e "  $(GREEN)make uninstall$(RESET)       Remove binary, desktop entry, and icon"
-	@echo -e "  $(GREEN)make bundle-macos$(RESET)   Build macOS app bundle ($(MACOS_APP))"
-	@echo -e "  $(GREEN)make install-macos$(RESET)  Build and install imge.app to $(MACOS_INSTALL_DIR)"
-	@echo -e "  $(GREEN)make uninstall-macos$(RESET) Remove $(MACOS_INSTALL_DIR)/imge.app"
 	@echo -e "  $(GREEN)make clean$(RESET)           Clean cargo build artifacts"
 	@echo -e "  $(GREEN)make distclean$(RESET)       Deep clean including target directory and temporary caches"
 
@@ -84,10 +75,6 @@ check:
 test:
 	$(CARGO) test
 
-# List newer versions of dependencies (read-only, Cargo.lock untouched)
-packages:
-	@sh scripts/packages.sh
-
 # Automated benchmarks
 bench: release
 	@python3 bench/run_benchmarks.py
@@ -107,12 +94,6 @@ install: release
 	@install -m 755 $(RELEASE_BIN) $(BIN_DIR)/imge
 	@echo -e "$(GREEN)Installed imge binary to $(BIN_DIR)/imge$(RESET)"
 
-ifeq ($(UNAME_S),Darwin)
-# Linux desktop integration (XDG) does nothing useful on macOS
-install-desktop associate-mime:
-	@echo "error: $@ is for Linux desktops; on macOS use 'make install-macos'" >&2
-	@exit 1
-else
 # Setup desktop shortcut, application icon, and file associations
 install-desktop: install
 	@mkdir -p $(APP_DIR)
@@ -152,7 +133,6 @@ associate-mime:
 	done
 	@echo -e "$(GREEN)imge is now associated as default viewer for:$(RESET)"
 	@echo -e "  $(YELLOW)PNG, JPEG, WebP, BMP, GIF, TIFF, ICO, and HEIC/HEIF$(RESET)"
-endif
 
 # Uninstall all files
 uninstall:
@@ -165,39 +145,3 @@ uninstall:
 	@gtk-update-icon-cache -f -t $(PREFIX)/share/icons/hicolor 2>/dev/null || true
 	@update-desktop-database $(APP_DIR) 2>/dev/null || true
 	@echo -e "$(GREEN)Removed imge binary, desktop entry, and icons.$(RESET)"
-
-# ==============================================================================
-# macOS
-# ==============================================================================
-
-ifneq ($(UNAME_S),Darwin)
-# Fail before compiling anything when not on macOS
-bundle-macos install-macos:
-	@echo "error: $@ requires macOS" >&2
-	@exit 1
-else
-# Build target/imge.app bundle (macOS only)
-bundle-macos: release
-	@rm -rf "$(MACOS_APP)"
-	@mkdir -p "$(MACOS_APP)/Contents/MacOS" "$(MACOS_APP)/Contents/Resources"
-	@install -m 755 $(RELEASE_BIN) "$(MACOS_APP)/Contents/MacOS/imge"
-	@sed 's/@VERSION@/$(MACOS_VERSION)/g' packaging/macos/Info.plist.in > "$(MACOS_APP)/Contents/Info.plist"
-	@printf 'APPL????' > "$(MACOS_APP)/Contents/PkgInfo"
-	@sh packaging/macos/build_icns.sh assets/icons "$(MACOS_APP)/Contents/Resources/imge.icns"
-	@codesign --force --sign - "$(MACOS_APP)" >/dev/null 2>&1 || true
-	@echo -e "$(GREEN)Built macOS app bundle: $(MACOS_APP)$(RESET)"
-
-# Install imge.app to /Applications (override MACOS_INSTALL_DIR=~/Applications if needed)
-install-macos: bundle-macos
-	@mkdir -p "$(MACOS_INSTALL_DIR)" 2>/dev/null && [ -w "$(MACOS_INSTALL_DIR)" ] || { \
-		echo "error: $(MACOS_INSTALL_DIR) is not writable; run with sudo or set MACOS_INSTALL_DIR=~/Applications" >&2; \
-		exit 1; \
-	}
-	@rm -rf "$(MACOS_INSTALL_DIR)/imge.app"
-	@cp -R "$(MACOS_APP)" "$(MACOS_INSTALL_DIR)/imge.app"
-	@echo -e "$(GREEN)Installed $(MACOS_INSTALL_DIR)/imge.app$(RESET)"
-endif
-
-uninstall-macos:
-	@rm -rf "$(MACOS_INSTALL_DIR)/imge.app"
-	@echo -e "$(GREEN)Removed $(MACOS_INSTALL_DIR)/imge.app$(RESET)"

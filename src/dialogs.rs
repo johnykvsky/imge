@@ -5,7 +5,11 @@ use crate::image_engine::{
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
-const WARNING: egui::Color32 = egui::Color32::from_rgb(255, 180, 80);
+/// Readable on the light and on the dark theme.
+fn warning(ui: &mut egui::Ui, text: impl Into<String>) {
+    let color = ui.visuals().warn_fg_color;
+    ui.colored_label(color, text.into());
+}
 
 fn display_name(path: &Path) -> String {
     path.file_name()
@@ -292,7 +296,7 @@ impl ResizeModal {
                         ));
                     }
                     Err(e) => {
-                        ui.colored_label(WARNING, e);
+                        warning(ui, e);
                     }
                 }
 
@@ -407,6 +411,8 @@ impl QualityModal {
 pub enum SaveQuestion {
     /// The file exists, and the save dialog has not asked about it.
     Overwrite(PathBuf),
+    /// Another program changed the file since it was opened.
+    ChangedOnDisk(PathBuf),
     /// The file has frames or pages that imge would not write back.
     DropFrames(PathBuf),
 }
@@ -445,11 +451,20 @@ impl SaveQuestionModal {
                 format!("{} already exists. Replace it?", display_name(path)),
                 "Replace",
             ),
+            SaveQuestion::ChangedOnDisk(path) => (
+                "File Changed on Disk",
+                format!(
+                    "Another program changed {} after it was opened here.\n\
+                     Saving over it deletes those changes.",
+                    display_name(path)
+                ),
+                "Overwrite Anyway",
+            ),
             SaveQuestion::DropFrames(path) => (
-                "Animation or Multiple Pages",
+                "More Than One Image",
                 format!(
                     "{} contains more than the one image shown here (animation frames, \
-                     pages or icon sizes).\nSaving over it keeps only this image and \
+                     pages, icon sizes, or the video of a motion photo).\nSaving over it keeps only this image and \
                      deletes the others.",
                     display_name(path)
                 ),
@@ -734,6 +749,8 @@ pub struct LosslessJpegModal {
     output_exists: bool,
     /// The last attempt found edges that cannot be transformed losslessly.
     edge_warning: bool,
+    /// The last attempt found further pictures that would not match any more.
+    pictures_warning: bool,
     /// Set when the user wants to choose an output file.
     pub pick_output: bool,
     pub should_apply: Option<LosslessJpegConfig>,
@@ -756,6 +773,7 @@ impl Default for LosslessJpegModal {
             custom_output_path: None,
             output_exists: false,
             edge_warning: false,
+            pictures_warning: false,
             pick_output: false,
             should_apply: None,
             focus_pending: false,
@@ -773,6 +791,7 @@ impl LosslessJpegModal {
         self.pick_output = false;
         self.focus_pending = true;
         self.edge_warning = false;
+        self.pictures_warning = false;
         self.trim_partial_mcu = false;
         // The previous copy belongs to another image; reusing it would replace it.
         self.save_to_new_file = false;
@@ -786,14 +805,32 @@ impl LosslessJpegModal {
 
     /// Shows the dialog again with the refused settings, suggesting to trim.
     pub fn open_with_edge_warning(&mut self, config: &LosslessJpegConfig, file: Option<PathBuf>) {
+        self.reopen(config, file);
+        self.edge_warning = true;
+        self.trim_partial_mcu = true;
+    }
+
+    /// Shows the dialog again, warning that further pictures will be left out.
+    pub fn open_with_pictures_warning(
+        &mut self,
+        config: &LosslessJpegConfig,
+        file: Option<PathBuf>,
+    ) {
+        self.reopen(config, file);
+        self.pictures_warning = true;
+    }
+
+    fn reopen(&mut self, config: &LosslessJpegConfig, file: Option<PathBuf>) {
         self.open(true, false, file);
         self.op = config.op;
         self.create_backup = config.create_backup;
         self.reset_exif_orientation = config.reset_exif_orientation;
         self.save_to_new_file = config.destination_path.is_some();
         self.set_output(config.destination_path.clone());
-        self.edge_warning = true;
-        self.trim_partial_mcu = true;
+        // Answers given earlier stay.
+        self.pictures_warning = config.drop_extra_pictures;
+        self.edge_warning = config.edges == EdgePolicy::Keep;
+        self.trim_partial_mcu = config.edges == EdgePolicy::Trim;
     }
 
     pub fn show(&mut self, ctx: &egui::Context) {
@@ -817,9 +854,7 @@ impl LosslessJpegModal {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 if !self.is_jpeg {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 180, 80),
-                        "JPG Lossless operations can only be performed on JPEG (.jpg / .jpeg) files.",
+                    warning(ui, "JPG Lossless operations can only be performed on JPEG files.",
                     );
                     ui.add_space(6.0);
                     ui.label("Save current image as JPEG to enable lossless DCT transformations.");
@@ -833,18 +868,19 @@ impl LosslessJpegModal {
                 }
 
                 if self.is_modified {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 200, 80),
-                        "⚠️ The current image has unsaved edits, which will be lost.\nA lossless transform works on the file on disk.",
+                    warning(ui, "⚠️ The current image has unsaved edits, which will be lost.\nA lossless transform works on the file on disk.",
                     );
                     ui.add_space(6.0);
                 }
 
                 if self.edge_warning {
-                    ui.colored_label(
-                        WARNING,
-                        "The size of this image is not a multiple of its JPEG block size, so a strip\nof up to 15 pixels at the edge cannot be moved losslessly.\nTrim it, or it will stay in the wrong place. Nothing has been changed yet.",
+                    warning(ui, "The size of this image is not a multiple of its JPEG block size, so a strip\nof up to 15 pixels at the edge cannot be moved losslessly.\nTrim it, or it will stay in the wrong place. Nothing has been changed yet.",
                     );
+                    ui.add_space(6.0);
+                }
+
+                if self.pictures_warning {
+                    warning(ui, "This file holds further pictures, such as an HDR brightness map, that cannot\nbe transformed with the main one. They will be left out of the result.\nNothing has been changed yet.");
                     ui.add_space(6.0);
                 }
 
@@ -896,7 +932,7 @@ impl LosslessJpegModal {
                     }
                 });
                 if self.save_to_new_file && self.output_exists {
-                    ui.colored_label(WARNING, "This file exists and will be replaced.");
+                    warning(ui, "This file exists and will be replaced.");
                 }
 
                 ui.add_space(14.0);
@@ -919,6 +955,7 @@ impl LosslessJpegModal {
                             } else {
                                 EdgePolicy::Refuse
                             },
+                            drop_extra_pictures: self.pictures_warning,
                             reset_exif_orientation: self.reset_exif_orientation,
                             destination_path: if self.save_to_new_file {
                                 self.custom_output_path.clone()

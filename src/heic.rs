@@ -1,12 +1,10 @@
 //! HEIC/HEIF decoding.
 //!
-//! On macOS decoding uses the system ImageIO framework, so there is no extra
-//! dependency. On other platforms we fall back to `heif-convert` from libheif
-//! if it is installed at runtime. The Linux build gets neither a new crate nor
-//! a new native library to link against.
+//! Uses `heif-convert` from libheif if it is installed at runtime, so the build
+//! needs neither a new crate nor a new native library to link against.
 
 use image::DynamicImage;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// File extensions handled by this module.
 pub const EXTENSIONS: &[&str] = &["heic", "heif"];
@@ -20,8 +18,8 @@ pub fn is_heic_extension(path: &Path) -> bool {
 /// Checks the ISO BMFF `ftyp` box for a HEIC/HEIF brand.
 ///
 /// AVIF files also carry the generic `mif1` HEIF brand, so they match too.
-/// That is intended: the `image` crate is built without AVIF, and ImageIO
-/// (macOS 13+) or `heif-convert` built with AV1 support can decode them.
+/// That is intended: the `image` crate is built without AVIF, and
+/// `heif-convert` built with AV1 support can decode them.
 pub fn is_heic_data(data: &[u8]) -> bool {
     if data.len() < 16 || &data[4..8] != b"ftyp" {
         return false;
@@ -60,39 +58,58 @@ fn is_heif_brand(brand: &[u8]) -> bool {
     brand == b"mif1" || brand == b"msf1"
 }
 
-/// Decodes HEIC/HEIF bytes into an upright image. `path` is only used by the
-/// external converter fallback on non-macOS platforms.
-pub fn decode(data: &[u8], path: &Path) -> Result<DynamicImage, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = path;
-        imageio::decode(data)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = data;
-        decode_with_heif_convert(path)
+/// A decoded, upright picture, with what the converter kept of its description.
+pub struct Decoded {
+    pub image: DynamicImage,
+    pub icc_profile: Option<Vec<u8>>,
+    /// EXIF data, starting with its TIFF header.
+    pub exif: Option<Vec<u8>>,
+}
+
+/// A private folder for the converted pictures, removed with everything in it.
+struct OutputDir(PathBuf);
+
+impl OutputDir {
+    fn new() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "imge_heic_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Fails if it exists, so it is certainly ours.
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self(dir))
     }
 }
 
-// Compiled on every platform (and used on non-macOS) so the non-macOS path is
-// still type-checked by `cargo check`/`clippy` on macOS.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn decode_with_heif_convert(path: &Path) -> Result<DynamicImage, String> {
+impl Drop for OutputDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Decodes a HEIC/HEIF file into an upright image.
+pub fn decode(path: &Path) -> Result<Decoded, String> {
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let out = std::env::temp_dir().join(format!(
-        "imge_heic_{}_{}.png",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-
+    let dir = OutputDir::new().map_err(|e| format!("Failed to create a temporary folder: {e}"))?;
+    let out = dir.0.join("out.png");
     let output = Command::new("heif-convert").arg(path).arg(&out).output();
-    let result = match output {
+    match output {
         Ok(output) if output.status.success() => {
-            image::open(&out).map_err(|e| format!("Failed to decode converted HEIC image: {e}"))
+            // With several pictures in the file, they are numbered: out-1.png and so on.
+            let out = if out.exists() {
+                out
+            } else {
+                let numbered = |n: usize| dir.0.join(format!("out-{n}.png"));
+                let main = numbered(main_picture(path).unwrap_or(1));
+                if main.exists() { main } else { numbered(1) }
+            };
+            read_converted(&out).map_err(|e| format!("Failed to decode converted HEIC image: {e}"))
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -108,219 +125,37 @@ fn decode_with_heif_convert(path: &Path) -> Result<DynamicImage, String> {
                 .to_string(),
         ),
         Err(e) => Err(format!("Failed to run heif-convert: {e}")),
-    };
-
-    let _ = std::fs::remove_file(&out);
-    result
+    }
 }
 
-#[cfg(target_os = "macos")]
-mod imageio {
-    use std::ffi::c_void;
-    use std::ptr;
+fn read_converted(png: &Path) -> image::ImageResult<Decoded> {
+    use image::ImageDecoder;
 
-    use image::metadata::Orientation;
-    use image::{DynamicImage, RgbaImage};
+    let mut decoder = image::ImageReader::open(png)?.into_decoder()?;
+    let icc_profile = decoder.icc_profile().ok().flatten();
+    let exif = decoder.exif_metadata().ok().flatten();
+    Ok(Decoded {
+        image: DynamicImage::from_decoder(decoder)?,
+        icc_profile,
+        exif,
+    })
+}
 
-    type CFTypeRef = *const c_void;
-    type CFDataRef = *const c_void;
-    type CFDictionaryRef = *const c_void;
-    type CFNumberRef = *const c_void;
-    type CFStringRef = *const c_void;
-    type CGColorSpaceRef = *const c_void;
-    type CGContextRef = *mut c_void;
-    type CGImageRef = *const c_void;
-    type CGImageSourceRef = *const c_void;
+/// The number of the main picture, counted from 1, according to `heif-info`, which comes
+/// with `heif-convert`.
+fn main_picture(path: &Path) -> Option<usize> {
+    let output = std::process::Command::new("heif-info")
+        .arg(path)
+        .output()
+        .ok()?;
+    main_picture_in(&String::from_utf8_lossy(&output.stdout))
+}
 
-    #[repr(C)]
-    struct CGPoint {
-        x: f64,
-        y: f64,
-    }
-
-    #[repr(C)]
-    struct CGSize {
-        width: f64,
-        height: f64,
-    }
-
-    #[repr(C)]
-    struct CGRect {
-        origin: CGPoint,
-        size: CGSize,
-    }
-
-    const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
-    const K_CGBITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12;
-    const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFRelease(cf: CFTypeRef);
-        fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> CFDataRef;
-        fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
-        fn CFNumberGetValue(number: CFNumberRef, the_type: i32, value_ptr: *mut c_void) -> u8;
-    }
-
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGColorSpaceCreateWithName(name: CFStringRef) -> CGColorSpaceRef;
-        static kCGColorSpaceSRGB: CFStringRef;
-        fn CGColorSpaceRelease(space: CGColorSpaceRef);
-        fn CGBitmapContextCreate(
-            data: *mut c_void,
-            width: usize,
-            height: usize,
-            bits_per_component: usize,
-            bytes_per_row: usize,
-            space: CGColorSpaceRef,
-            bitmap_info: u32,
-        ) -> CGContextRef;
-        fn CGContextRelease(ctx: CGContextRef);
-        fn CGContextDrawImage(ctx: CGContextRef, rect: CGRect, image: CGImageRef);
-        fn CGImageGetWidth(image: CGImageRef) -> usize;
-        fn CGImageGetHeight(image: CGImageRef) -> usize;
-        fn CGImageRelease(image: CGImageRef);
-    }
-
-    #[link(name = "ImageIO", kind = "framework")]
-    unsafe extern "C" {
-        fn CGImageSourceCreateWithData(
-            data: CFDataRef,
-            options: CFDictionaryRef,
-        ) -> CGImageSourceRef;
-        fn CGImageSourceCreateImageAtIndex(
-            source: CGImageSourceRef,
-            index: usize,
-            options: CFDictionaryRef,
-        ) -> CGImageRef;
-        fn CGImageSourceCopyPropertiesAtIndex(
-            source: CGImageSourceRef,
-            index: usize,
-            options: CFDictionaryRef,
-        ) -> CFDictionaryRef;
-        static kCGImagePropertyOrientation: CFStringRef;
-    }
-
-    /// Reads an integer property from an ImageIO properties dictionary.
-    unsafe fn int_property(properties: CFDictionaryRef, key: CFStringRef) -> Option<i32> {
-        let value = unsafe { CFDictionaryGetValue(properties, key) };
-        if value.is_null() {
-            return None;
-        }
-        let mut out: i32 = 0;
-        let ok = unsafe {
-            CFNumberGetValue(
-                value as CFNumberRef,
-                K_CF_NUMBER_SINT32_TYPE,
-                (&mut out as *mut i32).cast::<c_void>(),
-            )
-        } != 0;
-        ok.then_some(out)
-    }
-
-    /// Reads the EXIF orientation that ImageIO reports for the first image.
-    unsafe fn orientation(source: CGImageSourceRef) -> u8 {
-        let properties = unsafe { CGImageSourceCopyPropertiesAtIndex(source, 0, ptr::null()) };
-        if properties.is_null() {
-            return 1;
-        }
-        let orientation = unsafe { int_property(properties, kCGImagePropertyOrientation) };
-        unsafe { CFRelease(properties) };
-        orientation.map_or(1, |o| o.clamp(1, 8) as u8)
-    }
-
-    pub fn decode(data: &[u8]) -> Result<DynamicImage, String> {
-        let len = isize::try_from(data.len())
-            .map_err(|_| "HEIC file is too large to decode".to_string())?;
-        unsafe {
-            let cf_data = CFDataCreate(ptr::null(), data.as_ptr(), len);
-            if cf_data.is_null() {
-                return Err("Failed to allocate HEIC data".to_string());
-            }
-            let source = CGImageSourceCreateWithData(cf_data, ptr::null());
-            CFRelease(cf_data);
-            if source.is_null() {
-                return Err("Unrecognized HEIC/HEIF image".to_string());
-            }
-
-            let exif_orientation = orientation(source);
-            let cg_image = CGImageSourceCreateImageAtIndex(source, 0, ptr::null());
-            CFRelease(source);
-            if cg_image.is_null() {
-                return Err("Failed to decode HEIC/HEIF image".to_string());
-            }
-
-            let width = CGImageGetWidth(cg_image);
-            let height = CGImageGetHeight(cg_image);
-            let Some(bytes_per_row) = width.checked_mul(4) else {
-                CGImageRelease(cg_image);
-                return Err("HEIC image is too large".to_string());
-            };
-            let Some(byte_len) = bytes_per_row.checked_mul(height) else {
-                CGImageRelease(cg_image);
-                return Err("HEIC image is too large".to_string());
-            };
-            let (Ok(u32_width), Ok(u32_height)) = (u32::try_from(width), u32::try_from(height))
-            else {
-                CGImageRelease(cg_image);
-                return Err("HEIC image is too large".to_string());
-            };
-
-            let mut pixels = vec![0u8; byte_len];
-            // Convert into sRGB (iPhone photos are usually Display P3) so the
-            // pixels match what the rest of the app assumes.
-            let color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            if color_space.is_null() {
-                CGImageRelease(cg_image);
-                return Err("Failed to create color space".to_string());
-            }
-            let context = CGBitmapContextCreate(
-                pixels.as_mut_ptr().cast::<c_void>(),
-                width,
-                height,
-                8,
-                bytes_per_row,
-                color_space,
-                K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CGBITMAP_BYTE_ORDER_32_BIG,
-            );
-            CGColorSpaceRelease(color_space);
-            if context.is_null() {
-                CGImageRelease(cg_image);
-                return Err("Failed to create bitmap context".to_string());
-            }
-            let rect = CGRect {
-                origin: CGPoint { x: 0.0, y: 0.0 },
-                size: CGSize {
-                    width: width as f64,
-                    height: height as f64,
-                },
-            };
-            CGContextDrawImage(context, rect, cg_image);
-            CGContextRelease(context);
-            CGImageRelease(cg_image);
-
-            // Bitmap contexts premultiply alpha; undo that for straight RGBA.
-            for pixel in pixels.chunks_mut(4) {
-                let alpha = u32::from(pixel[3]);
-                if alpha != 0 && alpha != 255 {
-                    for channel in &mut pixel[..3] {
-                        let value = (u32::from(*channel) * 255 + alpha / 2) / alpha;
-                        *channel = value.min(255) as u8;
-                    }
-                }
-            }
-
-            let mut image = DynamicImage::ImageRgba8(
-                RgbaImage::from_raw(u32_width, u32_height, pixels)
-                    .ok_or_else(|| "Invalid decoded HEIC buffer".to_string())?,
-            );
-            if let Some(orientation) = Orientation::from_exif(exif_orientation) {
-                image.apply_orientation(orientation);
-            }
-            Ok(image)
-        }
-    }
+fn main_picture_in(info: &str) -> Option<usize> {
+    info.lines()
+        .filter(|line| line.starts_with("image:"))
+        .position(|line| line.contains("primary"))
+        .map(|index| index + 1)
 }
 
 #[cfg(test)]
@@ -344,46 +179,45 @@ mod tests {
         assert!(!is_heic_extension(Path::new("photo.jpg")));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn decodes_heic_with_imageio() {
-        use image::{Rgba, RgbaImage};
+    fn finds_the_main_picture() {
+        let info =
+            "main brand: heic\n\nimage: 9x9 (id=1)\n  bit depth: 8\nimage: 9x9 (id=2), primary\n";
+        assert_eq!(main_picture_in(info), Some(2));
+        assert_eq!(main_picture_in(""), None);
+    }
+
+    /// Needs libheif's programs; without them (as in CI) there is nothing to check.
+    #[test]
+    fn heic_keeps_its_profile_and_the_main_picture_of_several_opens() {
+        use image::{ImageEncoder, codecs::png::PngEncoder};
         use std::process::Command;
 
-        let dir = std::env::temp_dir();
-        let stem = format!("imge_heic_test_{}", std::process::id());
-        let png = dir.join(format!("{stem}.png"));
-        let heic = dir.join(format!("{stem}.heic"));
-
-        let mut img = RgbaImage::from_pixel(8, 4, Rgba([0, 0, 255, 255]));
-        for y in 0..4 {
-            for x in 0..4 {
-                img.put_pixel(x, y, Rgba([255, 0, 0, 255]));
-            }
+        let dir = OutputDir::new().unwrap();
+        let mut icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        // heif-enc ignores profiles whose length is not a multiple of 4.
+        icc.resize(icc.len().next_multiple_of(4), 0);
+        let len = icc.len() as u32;
+        icc[..4].copy_from_slice(&len.to_be_bytes());
+        for (name, shade) in [("a.png", 40), ("b.png", 200)] {
+            let mut encoder = PngEncoder::new(std::fs::File::create(dir.0.join(name)).unwrap());
+            encoder.set_icc_profile(icc.clone()).unwrap();
+            let image = image::RgbImage::from_pixel(64, 64, image::Rgb([shade; 3]));
+            image.write_with_encoder(encoder).unwrap();
         }
-        img.save(&png).unwrap();
-        let converted = Command::new("sips")
-            .args(["-s", "format", "heic"])
-            .arg(&png)
-            .arg("--out")
+        let heic = dir.0.join("two.heic");
+        let made = Command::new("heif-enc")
+            .args([dir.0.join("a.png"), dir.0.join("b.png")])
+            .arg("-o")
             .arg(&heic)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !converted {
-            let _ = std::fs::remove_file(&png);
+            .output();
+        if !made.is_ok_and(|output| output.status.success()) || !heic.exists() {
+            eprintln!("skipped: heif-enc cannot make a HEIC file here");
             return;
         }
-
-        let loaded = crate::image_engine::decode_file(&heic).unwrap();
-        assert_eq!(loaded.image.width(), 8);
-        assert_eq!(loaded.image.height(), 4);
-        let left = loaded.image.to_rgba8().get_pixel(1, 1).0;
-        let right = loaded.image.to_rgba8().get_pixel(6, 1).0;
-        assert!(left[0] > 200 && left[2] < 60, "left pixel was {left:?}");
-        assert!(right[2] > 200 && right[0] < 60, "right pixel was {right:?}");
-
-        let _ = std::fs::remove_file(png);
-        let _ = std::fs::remove_file(heic);
+        let decoded = decode(&heic).unwrap();
+        let shade = decoded.image.to_rgb8().get_pixel(9, 9).0[0];
+        assert!(shade.abs_diff(40) < 6, "not the main picture: {shade}");
+        assert_eq!(decoded.icc_profile, Some(icc));
     }
 }

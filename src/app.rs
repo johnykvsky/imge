@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::actions::{self, Action, FULLSCREEN_LABEL, MOD_KEY_LABEL};
+use crate::actions::{self, Action, MOD_KEY_LABEL};
 use crate::dialogs::{
     DiscardAnswer, DiscardModal, ImageInfoModal, LosslessJpegModal, QualityModal, ResizeModal,
     SaveAnswer, SaveQuestion, SaveQuestionModal,
@@ -17,7 +17,7 @@ use crate::image_engine::{
 use crate::paths::parse_image_path;
 use crate::prefetch::{Entry, Prefetcher};
 use crate::save_dialog::{SaveTarget, prompt_save_file};
-use crate::settings::Settings;
+use crate::settings::{Settings, Window};
 use crate::viewer::{CanvasStatus, ImageViewer};
 
 const SUPPORTED_EXTS: &[&str] = &[
@@ -70,6 +70,7 @@ enum JobResult {
     Saved(Result<SavedFile, String>),
     PartialEdge(LosslessJpegConfig),
     OpenPicked(Option<PathBuf>),
+    ExtraPictures(LosslessJpegConfig),
     SavePicked(Option<SaveTarget>),
     LosslessOutputPicked(Option<SaveTarget>),
     Failed(String),
@@ -138,6 +139,9 @@ pub struct ImgeApp {
     texture_dirty: bool,
     prefetch: Prefetcher,
     settings: Settings,
+    window: Window,
+    /// Asked for when it is first needed.
+    system_theme: Option<crate::system_theme::System>,
     text_pasted: bool,
     /// Keep re-fitting the image until this time, while the window changes size.
     refit_until: Option<Instant>,
@@ -154,7 +158,10 @@ pub struct ImgeApp {
 
 impl ImgeApp {
     pub fn new(initial_path: Option<PathBuf>, ctx: &egui::Context) -> Self {
+        let settings = Settings::load();
         let mut app = Self {
+            window: settings.window,
+            system_theme: None,
             engine: ImageEngine::new(),
             viewer: ImageViewer::new(),
             resize_modal: ResizeModal::default(),
@@ -173,7 +180,7 @@ impl ImgeApp {
             texture: None,
             texture_dirty: false,
             prefetch: Prefetcher::default(),
-            settings: Settings::load(),
+            settings,
             text_pasted: false,
             refit_until: None,
             last_title: String::new(),
@@ -205,13 +212,6 @@ impl ImgeApp {
         label: impl Into<String>,
         work: impl FnOnce() -> JobResult + Send + 'static,
     ) {
-        // macOS only allows file dialogs on the main thread.
-        if cfg!(target_os = "macos") && kind == JobKind::Dialog {
-            let result = work();
-            self.finish_job(result);
-            return;
-        }
-
         let (sender, result) = channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
@@ -297,6 +297,10 @@ impl ImgeApp {
             JobResult::PartialEdge(config) => {
                 self.lossless_modal
                     .open_with_edge_warning(&config, self.engine.file_path.clone());
+            }
+            JobResult::ExtraPictures(config) => {
+                self.lossless_modal
+                    .open_with_pictures_warning(&config, self.engine.file_path.clone());
             }
             JobResult::OpenPicked(Some(path)) => self.load_file(&path),
             JobResult::SavePicked(Some(target)) => self.save_to(target),
@@ -544,20 +548,15 @@ impl ImgeApp {
             return;
         }
 
-        let suggested_name = match self.engine.file_path {
-            Some(ref path) => {
-                let path = if crate::heic::is_heic_extension(path) {
-                    path.with_extension("png")
-                } else {
-                    path.clone()
-                };
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(crate::save_dialog::generate_new_filename)
-            }
-            None => crate::save_dialog::generate_new_filename(),
-        };
+        let name = self.engine.name_for_saving();
+        let current_ext = name
+            .as_deref()
+            .and_then(Path::extension)
+            .and_then(|e| e.to_str())
+            .map(str::to_string);
+        let suggested_name = name
+            .and_then(|name| name.to_str().map(str::to_string))
+            .unwrap_or_else(crate::save_dialog::generate_new_filename);
 
         let starting_dir = self
             .engine
@@ -565,13 +564,6 @@ impl ImgeApp {
             .as_ref()
             .and_then(|p| p.parent())
             .map(Path::to_path_buf);
-        let current_ext = self
-            .engine
-            .file_path
-            .as_ref()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .map(str::to_string);
 
         self.start_job(JobKind::Dialog, "Choosing where to save...", move || {
             JobResult::SavePicked(prompt_save_file(
@@ -588,7 +580,21 @@ impl ImgeApp {
         let SaveTarget { path, confirmed } = target;
         if !confirmed && path.exists() {
             self.save_question.open(SaveQuestion::Overwrite(path));
-        } else if self.engine.is_multi_frame() && self.engine.file_path.as_ref() == Some(&path) {
+        } else {
+            self.save_unless_changed(path);
+        }
+    }
+
+    fn save_unless_changed(&mut self, path: PathBuf) {
+        if self.engine.changed_on_disk(&path) {
+            self.save_question.open(SaveQuestion::ChangedOnDisk(path));
+        } else {
+            self.save_unless_frames_drop(path);
+        }
+    }
+
+    fn save_unless_frames_drop(&mut self, path: PathBuf) {
+        if self.engine.is_multi_frame() && self.engine.file_path.as_ref() == Some(&path) {
             self.save_question.open(SaveQuestion::DropFrames(path));
         } else {
             self.choose_quality_and_save(path);
@@ -616,8 +622,9 @@ impl ImgeApp {
         if !self.engine.is_modified && path.exists() {
             // Re-encoding an unchanged JPEG would only lose quality.
             self.status_message = "No changes to save".to_string();
-        } else if self.engine.is_heic_file() {
-            // HEIC is read-only; save as one of the writable formats instead.
+        } else if !self.engine.name_fits_format() {
+            // HEIC is read-only, and a misleading name would silently change the format.
+            self.status_message = "Choose a name that fits the format".to_string();
             self.save_as();
         } else {
             self.save_to(SaveTarget {
@@ -781,6 +788,7 @@ impl ImgeApp {
             Action::Zoom100 => self.viewer.set_zoom_100(),
             Action::ZoomFit => self.needs_fit = true,
             Action::TogglePreload => self.toggle_preload(),
+            Action::SetTheme(theme) => self.choose_theme(theme, ctx),
             Action::ToggleFullscreen => {
                 let enable = !is_fullscreen(ctx);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enable));
@@ -795,8 +803,62 @@ impl ImgeApp {
         ctx.request_repaint();
     }
 
+    fn choose_theme(&mut self, theme: egui::ThemePreference, ctx: &egui::Context) {
+        self.settings.theme = theme;
+        self.apply_theme(ctx);
+        if let Err(e) = self.settings.save() {
+            self.status_message = format!("Could not save the theme setting: {e}");
+        }
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        // On Linux, egui does not know what the desktop uses.
+        let theme = if self.settings.theme == egui::ThemePreference::System {
+            let system = self
+                .system_theme
+                .get_or_insert_with(|| crate::system_theme::System::follow(ctx));
+            system.theme().unwrap_or(egui::Theme::Dark).into()
+        } else {
+            self.settings.theme
+        };
+
+        if ctx.options(|o| o.theme_preference) != theme {
+            ctx.set_theme(theme);
+        }
+    }
+
+    /// Notes the size of the window, to open with it next time.
+    fn note_window(&mut self, ctx: &egui::Context) {
+        let (rect, maximized, fullscreen) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.maximized, v.fullscreen)
+        });
+        if fullscreen == Some(true) {
+            return;
+        }
+        self.window.maximized = maximized.unwrap_or(false);
+        // While maximized, keep the size to go back to.
+        if let Some(rect) = rect
+            && !self.window.maximized
+        {
+            self.window.size = rect.size().into();
+        }
+    }
+
+    fn save_window(&self) {
+        // Another imge window may have changed the other settings meanwhile.
+        let mut settings = Settings::load();
+        let rounded = |w: Window| (w.size.map(f32::round), w.maximized);
+        if rounded(settings.window) != rounded(self.window) {
+            settings.window = self.window;
+            // Not worth keeping the window open for.
+            let _ = settings.save();
+        }
+    }
+
     fn quit(&mut self, ctx: &egui::Context) {
-        if self.owns_clipboard && !cfg!(target_os = "macos") {
+        self.save_window();
+        if self.owns_clipboard {
             // Shutting down properly passes the copied image to the clipboard manager.
             self.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -884,6 +946,9 @@ impl ImgeApp {
                         path,
                         confirmed: true,
                     });
+                }
+                Some(SaveAnswer::Yes(SaveQuestion::ChangedOnDisk(path))) => {
+                    self.save_unless_frames_drop(path);
                 }
                 Some(SaveAnswer::Yes(SaveQuestion::DropFrames(path))) => {
                     self.choose_quality_and_save(path);
@@ -978,6 +1043,7 @@ impl ImgeApp {
             op,
             create_backup: false,
             edges: EdgePolicy::Refuse,
+            drop_extra_pictures: false,
             reset_exif_orientation: true,
             destination_path: None,
         });
@@ -993,6 +1059,7 @@ impl ImgeApp {
             match job.run() {
                 Ok(path) => load_first(vec![path], None, Some(message)),
                 Err(LosslessError::PartialEdge) => JobResult::PartialEdge(config),
+                Err(LosslessError::ExtraPictures) => JobResult::ExtraPictures(config),
                 Err(e) => JobResult::Failed(format!("Lossless transform error: {e}")),
             }
         });
@@ -1165,7 +1232,7 @@ impl ImgeApp {
                 item(
                     ui,
                     true,
-                    &format!("Fullscreen ({FULLSCREEN_LABEL})"),
+                    "Fullscreen (F11)",
                     Action::ToggleFullscreen,
                 );
                 ui.separator();
@@ -1175,6 +1242,17 @@ impl ImgeApp {
                     "Preload Adjacent Images: Off"
                 };
                 item(ui, true, preload_label, Action::TogglePreload);
+                ui.separator();
+                ui.menu_button("Theme", |ui| {
+                    for (name, theme) in [
+                        ("Auto (as the desktop)", egui::ThemePreference::System),
+                        ("Light", egui::ThemePreference::Light),
+                        ("Dark", egui::ThemePreference::Dark),
+                    ] {
+                        let mark = if self.settings.theme == theme { "✔" } else { "    " };
+                        item(ui, true, &format!("{mark} {name}"), Action::SetTheme(theme));
+                    }
+                });
             });
 
             ui.menu_button("Help", |ui| {
@@ -1242,19 +1320,13 @@ impl ImgeApp {
 
 impl eframe::App for ImgeApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_theme(ctx);
         self.poll_job(ctx);
         self.handle_close_request(ctx);
     }
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
-
-        #[cfg(target_os = "macos")]
-        if !self.modal_open() {
-            for path in crate::macos_open::take_pending() {
-                self.perform(Action::Load(path), ctx);
-            }
-        }
 
         if self.focus_frames > 0 {
             let is_focused = ctx.input(|i| i.viewport().focused == Some(true));
@@ -1379,6 +1451,7 @@ impl eframe::App for ImgeApp {
         });
 
         self.update_title(ctx);
+        self.note_window(ctx);
 
         if self.first_frame {
             self.first_frame = false;
@@ -1943,5 +2016,94 @@ mod tests {
         assert_eq!(app.queue, [Action::Quit]);
         app.queue.clear();
         settle(&mut app, &ctx);
+    }
+
+    #[test]
+    fn a_file_changed_by_another_program_is_not_replaced_silently() {
+        let dir = TempDir::new("changed");
+        let a = dir.image("a.png", 10);
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+        act(&mut app, &ctx, Action::FlipH);
+        dir.image("a.png", 300);
+        let theirs = std::fs::read(&a).unwrap();
+
+        act(&mut app, &ctx, Action::Save);
+        assert!(app.save_question.is_open());
+        press(&mut app, &ctx, egui::Key::Escape);
+        assert_eq!(std::fs::read(&a).unwrap(), theirs);
+
+        app.save_unless_frames_drop(a.clone()); // "Overwrite Anyway"
+        settle(&mut app, &ctx);
+        assert_eq!(image::image_dimensions(&a).unwrap(), (10, 10));
+
+        // Our own save is no change by another program.
+        act(&mut app, &ctx, Action::FlipH);
+        act(&mut app, &ctx, Action::Save);
+        assert!(!app.modal_open());
+        assert!(!app.engine.is_modified);
+    }
+
+    #[test]
+    fn further_pictures_are_mentioned_before_a_lossless_transform() {
+        let dir = TempDir::new("pictures");
+        let a = dir.image("a.jpg", 43);
+        let (mut app, ctx) = app();
+        app.load_file(&a);
+        settle(&mut app, &ctx);
+        let config = LosslessJpegConfig {
+            op: JpegLosslessOp::Hflip,
+            create_backup: true,
+            edges: EdgePolicy::Refuse,
+            drop_extra_pictures: false,
+            reset_exif_orientation: true,
+            destination_path: None,
+        };
+        app.finish_job(JobResult::ExtraPictures(config));
+        assert!(app.lossless_modal.is_open);
+        press(&mut app, &ctx, egui::Key::Enter);
+        // The edges are the next question, which must not forget the first answer.
+        assert!(app.lossless_modal.is_open && app.lossless_modal.trim_partial_mcu);
+        press(&mut app, &ctx, egui::Key::Enter);
+        assert!(!app.modal_open(), "{}", app.status_message);
+        assert!(dir.0.join("a.jpg.bak").exists());
+    }
+
+    #[test]
+    fn the_chosen_theme_is_applied() {
+        let (mut app, ctx) = app();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            app.settings.theme = theme.into();
+            app.apply_theme(&ctx);
+            assert_eq!(ctx.theme(), theme);
+        }
+    }
+
+    #[test]
+    fn the_window_size_is_noted_but_not_the_maximized_one() {
+        let (mut app, ctx) = app();
+        let mut show = |size: [f32; 2], maximized, fullscreen| {
+            let mut input = egui::RawInput::default();
+            let v = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            v.inner_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into()));
+            v.maximized = Some(maximized);
+            v.fullscreen = Some(fullscreen);
+            let mut output = ctx.run_ui(input, |ui| app.note_window(&ui.ctx().clone()));
+            output.textures_delta.clear();
+            app.window
+        };
+        let size = [800.0, 600.0];
+        let normal = Window {
+            size,
+            maximized: false,
+        };
+        assert_eq!(show(size, false, false), normal);
+        assert_eq!(show([1920.0, 1080.0], false, true), normal);
+        let maximized = Window {
+            size,
+            maximized: true,
+        };
+        assert_eq!(show([1920.0, 1050.0], true, false), maximized);
     }
 }

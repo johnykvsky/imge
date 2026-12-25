@@ -16,7 +16,8 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed base-devel git rust libjpeg-turbo pkgconf
+        # One test talks to a D-Bus of its own.
+        run: pacman -Syu --noconfirm --needed base-devel git rust libjpeg-turbo pkgconf dbus
       - uses: actions/checkout@v7
       - name: Format
         run: cargo fmt --all --check
@@ -38,3 +39,20 @@ jobs:
         run: rustup toolchain install 1.95 --profile minimal
       - name: Check
         run: cargo +1.95 check --all-targets --locked
+
+  # Known security problems in the dependencies (rustsec.org).
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo audit
+        run: |
+          cargo install --locked cargo-audit
+          cargo audit

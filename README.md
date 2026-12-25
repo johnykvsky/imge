@@ -1,13 +1,13 @@
-# imge `v0.0.8`
+# imge `v0.0.9`
 
-A fast, lightweight, and easy-to-use native image viewer and manipulation application for Linux (Manjaro, Arch, Ubuntu, Fedora, etc.) and macOS, built in **Rust** and inspired by IrfanView.
+A fast, lightweight, and easy-to-use native image viewer and manipulation application for Linux (Manjaro, Arch, Ubuntu, Fedora, etc.), built in **Rust** and inspired by IrfanView.
 
 Designed for quick edits without unnecessary complexity: open, paste from clipboard, crop, resize, rotate, flip, and export to any popular image format. No layers, no heavy drawing tools, minimal memory footprint.
 
 [![CI](https://github.com/johnykvsky/imge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/johnykvsky/imge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange)](Cargo.toml)
-![Platforms: Linux and macOS](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)
+![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey)
 
 ---
 
@@ -30,24 +30,24 @@ Designed for quick edits without unnecessary complexity: open, paste from clipbo
   - Flip horizontal (`H`) or vertical (`V`).
 - ⚡ **Lossless JPEG Transforms (`Shift+J`)**:
   - Rotate (90° CW, 180°, 90° CCW) and flip JPEG images directly in the DCT frequency domain without recompressing or losing quality.
+  - The video of a motion photo is kept. You are asked first if the file holds further pictures, such as an HDR brightness map, that cannot be rotated along.
   - Automatic EXIF orientation reset, optional `.bak` backup (existing backups are never replaced), a warning before edge pixels are affected, and overwrite or save-as support.
-- 📷 **HEIC / HEIF Photos**: Opens HEIC and HEIF images natively on macOS (via ImageIO) and on Linux when `heif-convert` from libheif is installed. Saving exports them to PNG, JPEG, WebP, GIF, BMP, or TIFF.
+- 📷 **HEIC / HEIF Photos**: Opens HEIC and HEIF images when `heif-convert` from libheif is installed. Saving exports them to PNG, JPEG, WebP, GIF, BMP, or TIFF. The color profile is kept, and so are the photo details (EXIF) in PNG, JPEG and WebP, if `heif-convert` passes them on.
 - 💾 **Multi-Format Export**:
   - Save as PNG, JPEG, WebP, GIF, BMP, TIFF.
   - Interactive quality slider for lossy JPEG compression; the last quality is remembered.
   - Transparent areas are filled with a background color of your choice when saving as JPEG.
   - Color profiles are kept in PNG, JPEG, WebP and TIFF. Images saved as GIF, BMP or ICO are converted to sRGB.
 - ⏪ **Undo / Redo (`Ctrl+Z` / `Ctrl+Y`)**: Up to 3 steps of history.
-- 🛡️ **Safe Saving**: Files are replaced atomically, JPEG metadata is kept when saving as JPEG (without the embedded EXIF, XMP and Photoshop previews, which would still show the unedited picture), and you are asked before unsaved changes are discarded, another file is replaced, or an animation or multi-page file is reduced to one image.
+- 🛡️ **Safe Saving**: Files are replaced atomically, JPEG metadata is kept when saving as JPEG (without the embedded EXIF, XMP and Photoshop previews, which would still show the unedited picture), and you are asked before unsaved changes are discarded, another file is replaced, a file that another program changed meanwhile is overwritten, or an animation, multi-page file or motion photo is reduced to one image. If the name of a file does not fit its real format, **Save** asks for a new name. File tags are kept on Linux.
 - ℹ️ **Image Information & EXIF (`I`)**: View image properties (dimensions, aspect ratio, color depth, memory footprint) and detailed camera EXIF tags.
-- 📁 **Folder Navigation**: Browse previous/next images in the same folder using arrow keys or `Space`/`Backspace`. For instant switching, turn on **View → Preload Adjacent Images** (off by default to save memory; stored as `preload=true` in `~/.config/imge/config` on Linux or `~/Library/Application Support/imge/config` on macOS). HEIC/HEIF files are not preloaded and are decoded when you open them.
+- 📁 **Folder Navigation**: Browse previous/next images in the same folder using arrow keys or `Space`/`Backspace`. For instant switching, turn on **View → Preload Adjacent Images** (off by default to save memory; stored as `preload=true` in `~/.config/imge/config`). HEIC/HEIF files are not preloaded and are decoded when you open them.
+- 🌗 **Light and Dark Theme**: Follows the desktop, or choose one in **View → Theme**. The window opens with the size it had last time.
 - 🖱️ **Drag and Drop**: Drag any image file from Dolphin, Nautilus, or your desktop directly into the window. Not available in native Wayland sessions; there, start the app through XWayland with `env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET imge`.
 
 ---
 
 ## Keyboard Shortcuts
-
-On macOS, use **Cmd** wherever the table below lists `Ctrl`.
 
 | Shortcut | Action |
 | :--- | :--- |
@@ -70,7 +70,7 @@ On macOS, use **Cmd** wherever the table below lists `Ctrl`.
 | `Ctrl + Shift + Z` / `Ctrl + Y` | Redo |
 | `1` / `Ctrl + 0` | 100% Actual Size |
 | `F` | Fit image to window |
-| `F11` (macOS also `Cmd+Ctrl+F`) | Toggle fullscreen |
+| `F11` | Toggle fullscreen |
 | `Left-Click Drag` | Draw rubber-band crop selection |
 | `Right-Click Drag` | **Pan / move image** in window |
 | `Right-Click` | Clear crop selection |
@@ -103,12 +103,11 @@ Private memory is what imge alone uses. PSS adds its proportional share of libra
   # Available via rustup:
   rustup default stable
   ```
-- **Optional** for HEIC/HEIF on Linux: install `heif-convert` (from libheif, e.g. `libheif-examples` on Debian/Ubuntu; `libheif` on Arch). macOS decodes HEIC natively and needs nothing extra.
+- **Optional** for HEIC/HEIF: install `heif-convert` (from libheif, e.g. `libheif-examples` on Debian/Ubuntu; `libheif` on Arch).
 - **System Dependencies** (libjpeg-turbo **3.0 or newer** is required):
   - Arch / Manjaro: `sudo pacman -S libjpeg-turbo pkgconf` (usually pre-installed)
   - Ubuntu / Debian: `sudo apt install libturbojpeg0-dev pkg-config`, only if your release ships version 3. Ubuntu 24.04 and older ship 2.1, so install 3.x from the [libjpeg-turbo releases](https://github.com/libjpeg-turbo/libjpeg-turbo/releases).
   - Fedora: `sudo dnf install turbojpeg-devel pkgconf-pkg-config`
-  - macOS: `brew install jpeg-turbo pkgconf`
 
 ### Quick Commands (Makefile)
 A [`Makefile`](Makefile) is provided for building, desktop integration, and system installation:
@@ -120,24 +119,9 @@ make install           # Install binary to ~/.local/bin/imge
 make install-desktop   # Install binary, desktop shortcut, icon & associate files
 make associate-mime    # Set imge as default viewer for all supported image formats
 make uninstall         # Remove binary, desktop shortcut, and icon
-make bundle-macos      # Build macOS app bundle (target/imge.app)
-make install-macos     # Build and install imge.app to /Applications
-make uninstall-macos   # Remove /Applications/imge.app
 make clean             # Clean cargo build artifacts
 make distclean         # Deep clean target/ and local temporary caches
 make help              # Show all available targets
-```
-
-### macOS App Bundle
-On macOS you can build a regular `.app` bundle (with icon, version metadata and image file associations):
-```bash
-make bundle-macos          # produces target/imge.app
-make install-macos         # copies it to /Applications
-```
-The bundle is ad-hoc signed, so it runs locally without extra steps. If `/Applications` is not writable, use `sudo make install-macos` or `make install-macos MACOS_INSTALL_DIR=~/Applications`. Open images from the app's File → Open dialog, by dragging them onto the window, or from the terminal:
-```bash
-open -a imge.app /path/to/image.png
-./target/release/imge /path/to/image.png
 ```
 
 ### Manual Cargo Commands
