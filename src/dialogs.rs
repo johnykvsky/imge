@@ -888,13 +888,13 @@ impl LosslessJpegModal {
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.op, JpegLosslessOp::Rot90, "⟳ Rotate 90° CW");
                     ui.selectable_value(&mut self.op, JpegLosslessOp::Rot270, "⟲ Rotate 90° CCW");
-                    ui.selectable_value(&mut self.op, JpegLosslessOp::Rot180, "↷ Rotate 180°");
+                    ui.selectable_value(&mut self.op, JpegLosslessOp::Rot180, "Rotate 180°");
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.op, JpegLosslessOp::Hflip, "⇄ Flip Horizontal");
-                    ui.selectable_value(&mut self.op, JpegLosslessOp::Vflip, "⇅ Flip Vertical");
-                    ui.selectable_value(&mut self.op, JpegLosslessOp::Transpose, "⤢ Transpose");
-                    ui.selectable_value(&mut self.op, JpegLosslessOp::Transverse, "⤡ Transverse");
+                    ui.selectable_value(&mut self.op, JpegLosslessOp::Hflip, "⬌ Flip Horizontal");
+                    ui.selectable_value(&mut self.op, JpegLosslessOp::Vflip, "⬍ Flip Vertical");
+                    ui.selectable_value(&mut self.op, JpegLosslessOp::Transpose, "Transpose");
+                    ui.selectable_value(&mut self.op, JpegLosslessOp::Transverse, "Transverse");
                 });
 
                 ui.add_space(10.0);

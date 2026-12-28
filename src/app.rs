@@ -1198,20 +1198,20 @@ impl ImgeApp {
                     item(
                         ui,
                         is_jpeg,
-                        "↷ Rotate 180° (Lossless)",
+                        "Rotate 180° (Lossless)",
                         lossless(JpegLosslessOp::Rot180),
                     );
                     ui.separator();
                     item(
                         ui,
                         is_jpeg,
-                        "⇄ Flip Horizontal (Lossless)",
+                        "⬌ Flip Horizontal (Lossless)",
                         lossless(JpegLosslessOp::Hflip),
                     );
                     item(
                         ui,
                         is_jpeg,
-                        "⇅ Flip Vertical (Lossless)",
+                        "⬍ Flip Vertical (Lossless)",
                         lossless(JpegLosslessOp::Vflip),
                     );
                     ui.separator();
@@ -1285,7 +1285,7 @@ impl ImgeApp {
             button(ui, has_image, "📐 Resize", Action::Resize);
             button(ui, self.viewer.selection.is_some(), "✂ Crop", Action::Crop);
             button(ui, has_image, "⟳ Rotate", Action::RotateCw);
-            button(ui, has_image, "⇄ Flip", Action::FlipH);
+            button(ui, has_image, "⬌ Flip", Action::FlipH);
             ui.separator();
             button(ui, true, "1:1", Action::Zoom100);
             button(ui, true, "Fit", Action::ZoomFit);
@@ -1575,7 +1575,7 @@ mod tests {
         let mut missing = String::new();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let font = egui::FontId::proportional(14.0);
-            missing = "📂📋💾↩↪📐✂⟳ℹ📁✔"
+            missing = "📂📋💾↩↪📐✂⟳⟲⬌⬍ℹ📁✔⚠"
                 .chars()
                 .filter(|&c| !ui.ctx().fonts_mut(|f| f.has_glyph(&font, c)))
                 .collect();
