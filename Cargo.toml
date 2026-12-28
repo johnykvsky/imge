@@ -23,6 +23,11 @@ turbojpeg = { version = "1.5.1", default-features = false, features = ["pkg-conf
 libc = "0.2"
 fast_image_resize = { version = "6", features = ["image"] }
 
+[features]
+# Builds libjpeg-turbo 3 into the program instead of using the one of the system. For
+# releases: Ubuntu 24.04 only has 2.x. Needs cmake and nasm.
+bundled-libjpeg = ["turbojpeg/cmake", "turbojpeg/require-simd"]
+
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 raw-window-handle = "0.6"

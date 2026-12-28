@@ -95,6 +95,19 @@ Private memory is what imge alone uses. PSS adds its proportional share of libra
 
 ---
 
+## Download
+
+[Releases](https://github.com/johnykvsky/imge/releases) have a build for x86-64, made on Ubuntu 24.04: it needs glibc 2.39 or newer, and OpenGL. libjpeg-turbo is built in. HEIC/HEIF files also need `heif-convert`, see [Prerequisites](#prerequisites).
+
+To install it for the current user, with `~/.local/bin` in your `PATH`:
+
+```bash
+tar -xzf imge-*-linux-x86_64.tar.gz -C ~/.local --strip-components=1
+update-desktop-database ~/.local/share/applications
+```
+
+---
+
 ## Building from Source
 
 ### Prerequisites
@@ -106,7 +119,7 @@ Private memory is what imge alone uses. PSS adds its proportional share of libra
 - **Optional** for HEIC/HEIF: install `heif-convert` (from libheif, e.g. `libheif-examples` on Debian/Ubuntu; `libheif` on Arch).
 - **System Dependencies** (libjpeg-turbo **3.0 or newer** is required):
   - Arch / Manjaro: `sudo pacman -S libjpeg-turbo pkgconf` (usually pre-installed)
-  - Ubuntu / Debian: `sudo apt install libturbojpeg0-dev pkg-config`, only if your release ships version 3. Ubuntu 24.04 and older ship 2.1, so install 3.x from the [libjpeg-turbo releases](https://github.com/libjpeg-turbo/libjpeg-turbo/releases).
+  - Ubuntu / Debian: `sudo apt install libturbojpeg0-dev pkg-config`, only if your release ships version 3. Ubuntu 24.04 and older ship 2.1, so install 3.x from the [libjpeg-turbo releases](https://github.com/libjpeg-turbo/libjpeg-turbo/releases), or build it into imge: `sudo apt install cmake nasm`, then `make install FEATURES=bundled-libjpeg`.
   - Fedora: `sudo dnf install turbojpeg-devel pkgconf-pkg-config`
 
 ### Quick Commands (Makefile)

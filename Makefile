@@ -8,6 +8,8 @@ PREFIX ?= $(HOME)/.local
 BIN    := target/release/imge
 FILE   ?=
 ARGS   ?=
+# Cargo features for `make build` and `make install`, such as bundled-libjpeg.
+FEATURES ?=
 BINDIR  := $(DESTDIR)$(PREFIX)/bin
 APPDIR  := $(DESTDIR)$(PREFIX)/share/applications
 HICOLOR := $(DESTDIR)$(PREFIX)/share/icons/hicolor
@@ -47,7 +49,7 @@ help: ## Show this list
 	@awk -F ':.*## ' '/^[a-z-]+:.*## / {printf "  make %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 build: ## Build the optimised app (target/release/imge)
-	$(CARGO) build --release --locked $(REMAP_PATHS)
+	$(CARGO) build --release --locked $(if $(FEATURES),--features "$(FEATURES)") $(REMAP_PATHS)
 
 release: build
 

@@ -19,6 +19,7 @@ jobs:
         # One test talks to a D-Bus of its own.
         run: pacman -Syu --noconfirm --needed base-devel git rust libjpeg-turbo pkgconf dbus
       - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
       # The same commands as `make check` on your computer.
       - name: Formatting and clippy
         run: make lint
@@ -33,11 +34,15 @@ jobs:
       - name: Install dependencies
         run: pacman -Syu --noconfirm --needed base-devel git rustup libjpeg-turbo pkgconf
       - uses: actions/checkout@v7
-      # Keep in sync with `rust-version` in Cargo.toml.
-      - name: Install Rust 1.95
-        run: rustup toolchain install 1.95 --profile minimal
+      # The version Cargo.toml promises.
+      - name: Install Rust
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal
+          rustup default "$version"
+      - uses: Swatinem/rust-cache@v2
       - name: Check
-        run: cargo +1.95 check --all-targets --locked
+        run: cargo check --all-targets --locked
 
   # Known security problems in the dependencies (rustsec.org).
   audit:
