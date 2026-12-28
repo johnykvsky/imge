@@ -1,4 +1,4 @@
-# imge `v0.0.9`
+# imge `v0.0.10`
 
 A fast, lightweight, and easy-to-use native image viewer and manipulation application for Linux (Manjaro, Arch, Ubuntu, Fedora, etc.), built in **Rust** and inspired by IrfanView.
 
@@ -34,7 +34,7 @@ Designed for quick edits without unnecessary complexity: open, paste from clipbo
   - Automatic EXIF orientation reset, optional `.bak` backup (existing backups are never replaced), a warning before edge pixels are affected, and overwrite or save-as support.
 - 📷 **HEIC / HEIF Photos**: Opens HEIC and HEIF images when `heif-convert` from libheif is installed. Saving exports them to PNG, JPEG, WebP, GIF, BMP, or TIFF. The color profile is kept, and so are the photo details (EXIF) in PNG, JPEG and WebP, if `heif-convert` passes them on.
 - 💾 **Multi-Format Export**:
-  - Save as PNG, JPEG, WebP, GIF, BMP, TIFF.
+  - Save as PNG, JPEG, WebP, GIF, BMP, TIFF. New images, such as pasted ones, default to JPEG.
   - Interactive quality slider for lossy JPEG compression; the last quality is remembered.
   - Transparent areas are filled with a background color of your choice when saving as JPEG.
   - Color profiles are kept in PNG, JPEG, WebP and TIFF. Images saved as GIF, BMP or ICO are converted to sRGB.

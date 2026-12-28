@@ -59,16 +59,15 @@ pub fn generate_new_filename() -> String {
     }
 }
 
+/// The format offered for an image that has no file yet, such as a pasted one.
+const NEW_FILE_EXT: &str = "jpg";
+
 pub fn get_default_filter_index(ext: Option<&str>) -> usize {
-    if let Some(ext) = ext {
-        let lower = ext.to_lowercase();
-        for (idx, filter) in SAVE_FILTERS.iter().enumerate() {
-            if filter.extensions.contains(&lower.as_str()) {
-                return idx;
-            }
-        }
-    }
-    0 // Default to PNG
+    let lower = ext.unwrap_or(NEW_FILE_EXT).to_lowercase();
+    SAVE_FILTERS
+        .iter()
+        .position(|filter| filter.extensions.contains(&lower.as_str()))
+        .unwrap_or(0) // PNG, for files in a format not offered here, such as HEIC
 }
 
 type PortalFilter = (String, Vec<(u32, String)>);
@@ -242,7 +241,7 @@ pub fn resolve_save_path(
             let ext = filter.map(|f| f.primary_ext).or(fallback_ext);
             let mut name = path.into_os_string();
             name.push(".");
-            name.push(ext.unwrap_or("png"));
+            name.push(ext.unwrap_or(NEW_FILE_EXT));
             PathBuf::from(name)
         }
     }
@@ -276,10 +275,11 @@ pub fn prompt_save_file(
 ) -> Option<SaveTarget> {
     let default_filter_idx = get_default_filter_index(current_file_ext);
     // Only fall back to an extension we can write.
-    let fallback_ext = current_file_ext.filter(|ext| {
-        !["heic", "heif"]
+    let fallback_ext = current_file_ext.map(|ext| {
+        let is_heic = ["heic", "heif"]
             .iter()
-            .any(|heic| ext.eq_ignore_ascii_case(heic))
+            .any(|heic| ext.eq_ignore_ascii_case(heic));
+        if is_heic { "png" } else { ext }
     });
 
     if let Ok(selection) = portal_save_file(
@@ -329,7 +329,10 @@ mod tests {
         assert_eq!(get_default_filter_index(Some("bmp")), 4);
         assert_eq!(get_default_filter_index(Some("tiff")), 5);
         assert_eq!(get_default_filter_index(Some("tif")), 5);
-        assert_eq!(get_default_filter_index(None), 0);
+        // Cannot be chosen in the dialog: PNG
+        assert_eq!(get_default_filter_index(Some("heic")), 0);
+        // New file: JPEG
+        assert_eq!(get_default_filter_index(None), 1);
     }
 
     #[test]
@@ -358,7 +361,7 @@ mod tests {
         );
         assert_eq!(
             resolve("/x/trip.2024", None),
-            PathBuf::from("/x/trip.2024.png")
+            PathBuf::from("/x/trip.2024.jpg")
         );
         assert_eq!(resolve("/x/a.JPG", None), PathBuf::from("/x/a.JPG"));
     }
@@ -386,10 +389,10 @@ mod tests {
         let resolved = resolve_save_path(p, None, Some("webp"));
         assert_eq!(resolved, PathBuf::from("/path/to/my_file.webp"));
 
-        // Fallback without filter and no fallback_ext: defaults to png
+        // Fallback without filter and no fallback_ext: a new file, defaults to jpg
         let p2 = PathBuf::from("/path/to/my_file");
         let resolved2 = resolve_save_path(p2, None, None);
-        assert_eq!(resolved2, PathBuf::from("/path/to/my_file.png"));
+        assert_eq!(resolved2, PathBuf::from("/path/to/my_file.jpg"));
     }
 
     #[test]
