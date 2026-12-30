@@ -1,4 +1,5 @@
 use eframe::egui;
+use egui_phosphor::regular as ph;
 use image::{DynamicImage, RgbaImage};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -158,6 +159,10 @@ pub struct ImgeApp {
 
 impl ImgeApp {
     pub fn new(initial_path: Option<PathBuf>, ctx: &egui::Context) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        ctx.set_fonts(fonts);
+
         let settings = Settings::load();
         let mut app = Self {
             window: settings.window,
@@ -1268,29 +1273,130 @@ impl ImgeApp {
 
     fn toolbar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let has_image = self.engine.has_image();
-        let mut button = |ui: &mut egui::Ui, enabled: bool, label: &str, action: Action| {
-            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+        let mut button = |ui: &mut egui::Ui, enabled, face: egui::RichText, name, key, action| {
+            let tip = format!("{name}   ({key})");
+            let button = egui::Button::new(face).frame_when_inactive(false);
+            let response = ui
+                .add_enabled(enabled, button)
+                .on_hover_text(&tip)
+                .on_disabled_hover_text(&tip);
+            if response.clicked() {
                 actions.push(action);
             }
         };
+        let icon = |glyph: &str| egui::RichText::new(glyph).size(18.0);
+        let ctrl = |key: &str| format!("{MOD_KEY_LABEL}+{key}");
+        let plain = |key: &str| key.to_string();
+        let (can_undo, can_redo) = (self.engine.can_undo(), self.engine.can_redo());
+        let can_crop = self.viewer.selection.is_some();
 
         ui.horizontal(|ui| {
-            button(ui, true, "📂 Open", Action::Open);
-            button(ui, true, "📋 Paste", Action::Paste);
-            button(ui, has_image, "💾 Save", Action::Save);
+            // The padding is part of the button's background under the mouse, so it replaces
+            // most of the gap.
+            ui.spacing_mut().button_padding = egui::vec2(4.0, 3.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
+
+            button(
+                ui,
+                true,
+                icon(ph::FOLDER_OPEN),
+                "Open",
+                ctrl("O"),
+                Action::Open,
+            );
+            button(
+                ui,
+                true,
+                icon(ph::CLIPBOARD_TEXT),
+                "Paste",
+                ctrl("V"),
+                Action::Paste,
+            );
+            button(
+                ui,
+                has_image,
+                icon(ph::FLOPPY_DISK),
+                "Save",
+                ctrl("S"),
+                Action::Save,
+            );
             ui.separator();
-            button(ui, self.engine.can_undo(), "↩ Undo", Action::Undo);
-            button(ui, self.engine.can_redo(), "↪ Redo", Action::Redo);
+            button(
+                ui,
+                can_undo,
+                icon(ph::ARROW_U_UP_LEFT),
+                "Undo",
+                ctrl("Z"),
+                Action::Undo,
+            );
+            button(
+                ui,
+                can_redo,
+                icon(ph::ARROW_U_UP_RIGHT),
+                "Redo",
+                ctrl("Y"),
+                Action::Redo,
+            );
             ui.separator();
-            button(ui, has_image, "📐 Resize", Action::Resize);
-            button(ui, self.viewer.selection.is_some(), "✂ Crop", Action::Crop);
-            button(ui, has_image, "⟳ Rotate", Action::RotateCw);
-            button(ui, has_image, "⬌ Flip", Action::FlipH);
+            button(
+                ui,
+                has_image,
+                icon(ph::RESIZE),
+                "Resize",
+                ctrl("R"),
+                Action::Resize,
+            );
+            button(
+                ui,
+                can_crop,
+                icon(ph::CROP),
+                "Crop",
+                plain("Enter"),
+                Action::Crop,
+            );
+            button(
+                ui,
+                has_image,
+                icon(ph::ARROW_CLOCKWISE),
+                "Rotate",
+                plain("R"),
+                Action::RotateCw,
+            );
+            button(
+                ui,
+                has_image,
+                icon(ph::FLIP_HORIZONTAL),
+                "Flip",
+                plain("H"),
+                Action::FlipH,
+            );
             ui.separator();
-            button(ui, true, "1:1", Action::Zoom100);
-            button(ui, true, "Fit", Action::ZoomFit);
+            // No icon says this as clearly.
+            button(
+                ui,
+                true,
+                "1:1".into(),
+                "Actual size",
+                plain("1"),
+                Action::Zoom100,
+            );
+            button(
+                ui,
+                true,
+                icon(ph::CORNERS_OUT),
+                "Fit to window",
+                plain("F"),
+                Action::ZoomFit,
+            );
             ui.separator();
-            button(ui, has_image, "ℹ Info", Action::Info);
+            button(
+                ui,
+                has_image,
+                icon(ph::INFO),
+                "Info",
+                plain("I"),
+                Action::Info,
+            );
         });
     }
 
@@ -1570,12 +1676,26 @@ mod tests {
     }
 
     #[test]
-    fn fonts_have_the_toolbar_icons() {
-        let ctx = egui::Context::default();
+    fn fonts_have_all_icons() {
+        let (_app, ctx) = app();
+        let toolbar = [
+            ph::FOLDER_OPEN,
+            ph::CLIPBOARD_TEXT,
+            ph::FLOPPY_DISK,
+            ph::ARROW_U_UP_LEFT,
+            ph::ARROW_U_UP_RIGHT,
+            ph::RESIZE,
+            ph::CROP,
+            ph::ARROW_CLOCKWISE,
+            ph::FLIP_HORIZONTAL,
+            ph::CORNERS_OUT,
+            ph::INFO,
+        ];
+        let icons = toolbar.concat() + "⟳⟲⬌⬍📁✔⚠";
         let mut missing = String::new();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let font = egui::FontId::proportional(14.0);
-            missing = "📂📋💾↩↪📐✂⟳⟲⬌⬍ℹ📁✔⚠"
+            missing = icons
                 .chars()
                 .filter(|&c| !ui.ctx().fonts_mut(|f| f.has_glyph(&font, c)))
                 .collect();

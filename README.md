@@ -1,4 +1,4 @@
-# imge `v0.0.10`
+# imge `v0.0.11`
 
 A fast, lightweight, and easy-to-use native image viewer and manipulation application for Linux (Manjaro, Arch, Ubuntu, Fedora, etc.), built in **Rust** and inspired by IrfanView.
 

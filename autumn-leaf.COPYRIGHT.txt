@@ -1,0 +1,13 @@
+File:        autumn-leaf.jpg; the photo is also visible in the screenshot imge.jpg
+Changes:     resized from 4417x3317 to 1920x1442 and compressed again
+Title:       Autumn leaf in the wind
+Author:      Aaron Burden (https://unsplash.com/@aaronburden)
+Date:        2015-10-21
+Source:      https://unsplash.com/photos/O_uclUtckOI
+Copy from:   https://commons.wikimedia.org/wiki/File:Autumn_leaf_in_the_wind_(Unsplash).jpg
+SHA-1:       535063e62212622c484f2f16a2024d7726c2ee79 (of the original, before resizing)
+
+License:     CC0 1.0 Universal (public domain dedication), as recorded by Wikimedia Commons
+             https://creativecommons.org/publicdomain/zero/1.0/
+
+The MIT license of imge (see LICENSE) does not apply to this photo.
